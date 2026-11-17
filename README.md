@@ -8,6 +8,29 @@ https://github.com/user-attachments/assets/5eb43773-07c5-4cc6-905c-358fdd956964
 
 hyprglaze renders GLSL shaders and modular effects on the background layer. The wallpaper knows what is happening above it: window geometry, focus, cursor position, and system audio all feed the shaders in real time.
 
+## What this fork adds
+
+This is a fork of [slastra/hyprglaze](https://github.com/slastra/hyprglaze),
+kept merged with upstream. On top of it:
+
+- **Shadertoy effect host** (`effect = "shadertoy"`): runs any shader written
+  against Shadertoy's `mainImage` convention, including the bundled
+  [kde-shader-wallpaper](kde-shader-wallpaper/) library. Full Shadertoy uniform
+  set (`iDate`, `iFrame`, `iTimeDelta`, `iFrameRate`, `iSampleRate`,
+  `iChannelResolution`, `iChannelTime`), `channel0..3` image inputs with real
+  resolution, and an optional audio-reactive `iChannel0` (`audio = true`).
+  `zig build shadertoy-wrap -- file.frag` prints the wrapped source for
+  validation. [docs/effects.md](docs/effects.md#shadertoy-effect).
+- **Per-output configuration**: `[outputs."<name>"]` overrides effect, shader,
+  theme and the transition/cursor/geometry knobs per monitor, so one config
+  drives a different wallpaper on each display.
+  [docs/configuration.md](docs/configuration.md#per-output-configuration).
+- **Special-workspace (scratchpad) tracking on Hyprland 0.57**: 0.57 lists
+  special workspaces with a nil id. Upstream guards the resulting watcher
+  crash; this fork also keys specials by monitor + name so scratchpad windows
+  stay in the tracked strip while a special is open. Verified on 0.57.2 in the
+  nested harness.
+
 ## Features
 
 - Renders behind all windows via wlr-layer-shell, on a chosen monitor or one instance per monitor
@@ -49,6 +72,7 @@ hyprglaze renders GLSL shaders and modular effects on the background layer. The 
 | `coral` | Brain coral grown by Gray-Scott reaction-diffusion: flat folds creep out from window frames and fill the desktop with mazes and worms, coral under a window slowly dies back to bare rock and regrows when the window leaves, the cursor draws seed that buckles into folds, slow tides dissolve patches into spots and clearings so the reef never sets, and pulses of light run down the folds with the music |
 | `flux` | Magnetic field lines: every window is a bar magnet, the cursor a compass needle; pulses flow north to south with the music |
 | `crystal` | A ray-traced cluster of quartz shards with real refraction and dispersion; your windows are the lights, and the focused one is the key light |
+| `shadertoy` | Runs any Shadertoy-style `mainImage` shader, including the bundled kde-shader-wallpaper library: image channels on `iChannel0..3`, optional audio-reactive channel 0, full Shadertoy uniform set |
 
 ## Install
 
