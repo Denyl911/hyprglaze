@@ -30,10 +30,7 @@ const effects = @import("../effects.zig");
 const Uniforms = @import("uniforms.zig").Uniforms;
 const config_mod = @import("../core/config.zig");
 
-const c = @cImport({
-    @cInclude("GLES3/gl3.h");
-    @cInclude("time.h");
-});
+const c = @import("c");
 
 /// Channels the wrapper declares.
 const n_channels = 4;

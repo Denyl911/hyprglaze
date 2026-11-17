@@ -147,13 +147,15 @@ __hyprglaze.t = hl.timer(function()
     end
 
     -- Nearest existing neighbor workspaces per monitor (ids have gaps, so
-    -- "adjacent" is the closest id, not id±1). Specials never join a strip:
-    -- on 0.57 they carry a nil id, which must never reach the compare below.
+    -- "adjacent" is the closest id, not id±1). Specials never join a strip.
     local prev_id, next_id = {}, {}
     for _, other in ipairs(hl.get_workspaces()) do
         local om, oid = other.monitor, other.id
         local mi = om and midx[om.id]
-        if mi and oid and oid > 0 then
+        -- Specials (nil id on 0.57) and workspaces mid-creation/teardown can
+        -- be listed without an id; comparing that nil raised "attempt to
+        -- compare number with nil".
+        if mi and type(oid) == "number" and oid > 0 then
             local a = active[mi]
             if a > 0 and oid ~= a then
                 if oid < a and (not prev_id[mi] or oid > prev_id[mi]) then prev_id[mi] = oid end
