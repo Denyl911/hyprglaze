@@ -59,6 +59,21 @@ local function clean(s)
     return string.sub(string.gsub(s or "", "[%z\1-\31\127]", ""), 1, 64)
 end
 
+-- Slot-map identity for a workspace object. Regular workspaces key by their
+-- positive numeric id, exactly as before. Specials have no usable id on 0.57
+-- (nil; 0.56 used a negative one) and their name alone ("special:magic")
+-- collides across monitors, so they key by monitor id + name. The special
+-- slot and the windows on it both go through here, so the two sides can never
+-- disagree about which key a special lives under.
+local function wskey(ws)
+    if ws == nil then return nil end
+    local id = ws.id
+    if type(id) == "number" and id > 0 then return id end
+    if type(ws.name) ~= "string" then return nil end
+    local mon = ws.monitor
+    return tostring(mon and mon.id) .. ":" .. ws.name
+end
+
 __hyprglaze.t = hl.timer(function()
     local c = hl.get_cursor_pos()
     local cx, cy = math.floor(c.x), math.floor(c.y)
@@ -124,18 +139,21 @@ __hyprglaze.t = hl.timer(function()
         if aid < 0 then aid = 0 end
         active[mi] = aid
 
-        local sw = m.active_special_workspace
-        local sid = (type(sw) == "number" and sw) or (sw and sw.id) or 0
-        if sid ~= 0 then special[mi] = sid end
+        -- Name-based key: on 0.57 a special's .id is nil, so reading an id
+        -- here would silently drop the scratchpad from the strip even apart
+        -- from the crash in the neighbor loop below.
+        local skey = wskey(m.active_special_workspace)
+        if skey then special[mi] = skey end
     end
 
     -- Nearest existing neighbor workspaces per monitor (ids have gaps, so
-    -- "adjacent" is the closest id, not id±1). Specials never join a strip.
+    -- "adjacent" is the closest id, not id±1). Specials never join a strip:
+    -- on 0.57 they carry a nil id, which must never reach the compare below.
     local prev_id, next_id = {}, {}
     for _, other in ipairs(hl.get_workspaces()) do
         local om, oid = other.monitor, other.id
         local mi = om and midx[om.id]
-        if mi and oid > 0 then
+        if mi and oid and oid > 0 then
             local a = active[mi]
             if a > 0 and oid ~= a then
                 if oid < a and (not prev_id[mi] or oid > prev_id[mi]) then prev_id[mi] = oid end
@@ -159,13 +177,12 @@ __hyprglaze.t = hl.timer(function()
         -- The scratchpad's own windows share the active slot, so they are
         -- tracked alongside what they cover rather than instead of it.
         local s = special[mi]
-        if s and s ~= 0 then slot_mi[s], slot_rel[s] = mi, 0 end
+        if s then slot_mi[s], slot_rel[s] = mi, 0 end
     end
 
     for _, w in ipairs(hl.get_windows({ mapped = true })) do
         if w.visible then
-            local wid = (type(w.workspace) == "number" and w.workspace)
-                or (w.workspace and w.workspace.id)
+            local wid = wskey(w.workspace)
             local mi = wid and slot_mi[wid]
             if mi then
                 local rel = slot_rel[wid]
