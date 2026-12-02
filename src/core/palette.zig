@@ -1,5 +1,6 @@
 const std = @import("std");
 const iohelp = @import("io_helper.zig");
+const jsonout = @import("jsonout.zig");
 
 const log = std.log.scoped(.palette);
 
@@ -111,12 +112,47 @@ pub fn loadTheme(allocator: std.mem.Allocator, theme_name: []const u8) !Palette 
     return error.ThemeNotFound;
 }
 
-pub fn listThemes(allocator: std.mem.Allocator) !void {
+pub fn listThemes(allocator: std.mem.Allocator, json: bool) !void {
     const td = try readThemesData(allocator);
     defer if (td.owned) allocator.free(td.data);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, td.data, .{});
     defer parsed.deinit();
+
+    if (json) {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var arr = std.json.Array.init(arena);
+        for (try themeList(parsed.value)) |theme| {
+            if (theme != .object) continue;
+            const obj = theme.object;
+            const name_val = obj.get("name") orelse continue;
+            if (name_val != .string) continue;
+
+            var o: std.json.ObjectMap = .empty;
+            try o.put(arena, "name", .{ .string = try arena.dupe(u8, name_val.string) });
+            try putThemeString(&o, arena, obj, "variant");
+            try putThemeString(&o, arena, obj, "background");
+            try putThemeString(&o, arena, obj, "foreground");
+            try putThemeString(&o, arena, obj, "cursor");
+
+            var colors = std.json.Array.init(arena);
+            var i: usize = 1;
+            while (i <= max_palette_colors) : (i += 1) {
+                var key_buf: [16]u8 = undefined;
+                const key = std.fmt.bufPrint(&key_buf, "color_{d:0>2}", .{i}) catch break;
+                if (obj.get(key)) |c| {
+                    if (c == .string) try colors.append(.{ .string = try arena.dupe(u8, c.string) });
+                }
+            }
+            try o.put(arena, "colors", .{ .array = colors });
+            try arr.append(.{ .object = o });
+        }
+        try jsonout.printJson(.{ .array = arr });
+        return;
+    }
 
     var stdout_buf: [4096]u8 = undefined;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -135,6 +171,30 @@ pub fn listThemes(allocator: std.mem.Allocator) !void {
     }
     try stdout.print("\n{d} themes available\n", .{count});
     try stdout.flush();
+}
+
+fn putThemeString(o: *std.json.ObjectMap, arena: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8) !void {
+    if (obj.get(key)) |v| {
+        if (v == .string) try o.put(arena, key, .{ .string = try arena.dupe(u8, v.string) });
+    }
+}
+
+/// Whether a theme name exists in themes.json (case-insensitive, like
+/// `loadTheme`). Used by `--set theme=…` to reject typos before writing.
+pub fn hasTheme(allocator: std.mem.Allocator, name: []const u8) !bool {
+    const td = try readThemesData(allocator);
+    defer if (td.owned) allocator.free(td.data);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, td.data, .{});
+    defer parsed.deinit();
+
+    for (try themeList(parsed.value)) |theme| {
+        if (theme != .object) continue;
+        const name_val = theme.object.get("name") orelse continue;
+        if (name_val != .string) continue;
+        if (std.ascii.eqlIgnoreCase(name_val.string, name)) return true;
+    }
+    return false;
 }
 
 fn parseTheme(obj: std.json.ObjectMap, name: []const u8) Palette {

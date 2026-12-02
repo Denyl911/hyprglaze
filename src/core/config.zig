@@ -633,3 +633,566 @@ test "applyOutputOverride inherits unspecified fields" {
     try std.testing.expectEqualStrings("starfield", cfg.effect);
     try std.testing.expectEqual(@as(f32, 0.5), cfg.cursor_smoothing);
 }
+
+// ---------------------------------------------------------------------------
+// Config editing: `hyprglaze --set KEY=VALUE`
+//
+// A surgical editor in the spirit of setTheme: it rewrites only the lines that
+// carry the edited keys and appends section headers when they are missing, so
+// comments, ordering and formatting elsewhere stay byte-for-byte. Anything it
+// cannot model safely is refused rather than approximated: multiline strings,
+// arrays of tables, multiline arrays, and inline tables for `outputs`.
+
+pub const Set = struct {
+    /// Dotted key path, e.g. "effect", "transition.duration",
+    /// "shadertoy.channel0". Segments may be quoted TOML keys.
+    key: []const u8,
+    /// TOML value literal, e.g. `"Nord"`, `true`, `0.25`.
+    value: []const u8,
+};
+
+pub const SetOptions = struct {
+    /// Scope the sets to `[outputs."<name>"]` instead of the top level.
+    output: ?[]const u8 = null,
+};
+
+const Section = struct {
+    key: []const u8,
+    header_line: ?usize,
+    start_line: usize,
+    end_line: usize,
+};
+
+const Header = struct { line: usize, path: []const []const u8 };
+
+fn isBareKeyChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+fn unquoteSegment(arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (raw.len == 0) return error.BadKeyPath;
+    return switch (raw[0]) {
+        '"' => blk: {
+            if (raw.len < 2 or raw[raw.len - 1] != '"') return error.BadKeyPath;
+            var buf: std.ArrayList(u8) = .empty;
+            var i: usize = 1;
+            while (i + 1 < raw.len) : (i += 1) {
+                const c = raw[i];
+                if (c == '\\' and i + 2 < raw.len) {
+                    i += 1;
+                    try buf.append(arena, switch (raw[i]) {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        else => raw[i],
+                    });
+                    continue;
+                }
+                try buf.append(arena, c);
+            }
+            break :blk try buf.toOwnedSlice(arena);
+        },
+        '\'' => blk: {
+            if (raw.len < 2 or raw[raw.len - 1] != '\'') return error.BadKeyPath;
+            break :blk try arena.dupe(u8, raw[1 .. raw.len - 1]);
+        },
+        else => blk: {
+            for (raw) |c| if (!isBareKeyChar(c)) return error.BadKeyPath;
+            break :blk try arena.dupe(u8, raw);
+        },
+    };
+}
+
+fn splitPath(arena: std.mem.Allocator, path: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var start: usize = 0;
+    var i: usize = 0;
+    var quote: u8 = 0;
+    while (true) {
+        if (i >= path.len or (quote == 0 and path[i] == '.')) {
+            const raw = std.mem.trim(u8, path[start..i], " \t");
+            if (raw.len == 0) return error.BadKeyPath;
+            try out.append(arena, try unquoteSegment(arena, raw));
+            if (i >= path.len) break;
+            start = i + 1;
+            i = start;
+            continue;
+        }
+        const c = path[i];
+        if (quote != 0) {
+            if (quote == '"' and c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == quote) quote = 0;
+        } else if (c == '"' or c == '\'') {
+            quote = c;
+        }
+        i += 1;
+    }
+    if (out.items.len == 0) return error.BadKeyPath;
+    return out.toOwnedSlice(arena);
+}
+
+fn canonicalPath(arena: std.mem.Allocator, segs: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (segs, 0..) |seg, i| {
+        if (i != 0) try out.append(arena, 0x1f);
+        try out.appendSlice(arena, seg);
+    }
+    return out.toOwnedSlice(arena);
+}
+
+fn writeSegment(out: *std.ArrayList(u8), arena: std.mem.Allocator, seg: []const u8) !void {
+    var bare = seg.len != 0;
+    for (seg) |c| if (!isBareKeyChar(c)) {
+        bare = false;
+        break;
+    };
+    if (bare) {
+        try out.appendSlice(arena, seg);
+        return;
+    }
+    try out.append(arena, '"');
+    for (seg) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(arena, "\\\""),
+            '\\' => try out.appendSlice(arena, "\\\\"),
+            '\n' => try out.appendSlice(arena, "\\n"),
+            '\t' => try out.appendSlice(arena, "\\t"),
+            '\r' => try out.appendSlice(arena, "\\r"),
+            else => try out.append(arena, c),
+        }
+    }
+    try out.append(arena, '"');
+}
+
+fn formatHeader(arena: std.mem.Allocator, segs: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '[');
+    for (segs, 0..) |seg, i| {
+        if (i != 0) try out.append(arena, '.');
+        try writeSegment(&out, arena, seg);
+    }
+    try out.append(arena, ']');
+    return out.toOwnedSlice(arena);
+}
+
+fn formatKeyLine(arena: std.mem.Allocator, key: []const u8, value: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try writeSegment(&out, arena, key);
+    try out.appendSlice(arena, " = ");
+    try out.appendSlice(arena, value);
+    return out.toOwnedSlice(arena);
+}
+
+fn parseHeaderLine(arena: std.mem.Allocator, trimmed: []const u8) ![]const []const u8 {
+    if (trimmed.len < 2 or trimmed[0] != '[') return error.UnsupportedToml;
+    if (trimmed[1] == '[') return error.UnsupportedToml; // [[array of tables]]
+    var i: usize = 1;
+    var quote: u8 = 0;
+    var close: ?usize = null;
+    while (i < trimmed.len) : (i += 1) {
+        const c = trimmed[i];
+        if (quote != 0) {
+            if (quote == '"' and c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (c == quote) quote = 0;
+        } else if (c == '"' or c == '\'') {
+            quote = c;
+        } else if (c == ']') {
+            close = i;
+            break;
+        }
+    }
+    const end = close orelse return error.UnsupportedToml;
+    const rest = std.mem.trim(u8, trimmed[end + 1 ..], " \t");
+    if (rest.len != 0 and rest[0] != '#') return error.UnsupportedToml;
+    return splitPath(arena, std.mem.trim(u8, trimmed[1..end], " \t"));
+}
+
+fn scanSections(arena: std.mem.Allocator, lines: []const []const u8) ![]const Section {
+    var headers: std.ArrayList(Header) = .empty;
+    for (lines, 0..) |line, li| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len == 0 or t[0] != '[') continue;
+        try headers.append(arena, .{ .line = li, .path = try parseHeaderLine(arena, t) });
+    }
+
+    var secs: std.ArrayList(Section) = .empty;
+    const first = if (headers.items.len > 0) headers.items[0].line else lines.len;
+    try secs.append(arena, .{ .key = "", .header_line = null, .start_line = 0, .end_line = first });
+    for (headers.items, 0..) |h, hi| {
+        const end = if (hi + 1 < headers.items.len) headers.items[hi + 1].line else lines.len;
+        try secs.append(arena, .{
+            .key = try canonicalPath(arena, h.path),
+            .header_line = h.line,
+            .start_line = h.line + 1,
+            .end_line = end,
+        });
+    }
+    return secs.toOwnedSlice(arena);
+}
+
+fn findKeyLine(arena: std.mem.Allocator, lines: []const []const u8, sec: Section, key: []const u8) ?usize {
+    for (sec.start_line..sec.end_line) |li| {
+        const trimmed = std.mem.trim(u8, lines[li], " \t\r");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        var i: usize = 0;
+        var quote: u8 = 0;
+        var eq: ?usize = null;
+        while (i < trimmed.len) : (i += 1) {
+            const c = trimmed[i];
+            if (quote != 0) {
+                if (quote == '"' and c == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (c == quote) quote = 0;
+            } else if (c == '"' or c == '\'') {
+                quote = c;
+            } else if (c == '=') {
+                eq = i;
+                break;
+            }
+        }
+        const e = eq orelse continue;
+        const lhs = std.mem.trim(u8, trimmed[0..e], " \t");
+        const segs = splitPath(arena, lhs) catch continue;
+        if (segs.len == 1 and std.mem.eql(u8, segs[0], key)) return li;
+    }
+    return null;
+}
+
+fn insertionPoint(lines: []const []const u8, sec: Section) usize {
+    var at = sec.start_line;
+    var li = sec.start_line;
+    while (li < sec.end_line) : (li += 1) {
+        if (std.mem.trim(u8, lines[li], " \t\r").len != 0) at = li + 1;
+    }
+    return at;
+}
+
+fn isPathPrefix(prefix: []const u8, full: []const u8) bool {
+    if (prefix.len == 0 or prefix.len >= full.len) return false;
+    return std.mem.startsWith(u8, full, prefix) and full[prefix.len] == 0x1f;
+}
+
+fn rejectInlineOutput(contents: []const u8) !void {
+    var it = std.mem.splitScalar(u8, contents, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (t.len == 0 or t[0] == '#') continue;
+        const key_end = std.mem.indexOfAny(u8, t, " \t=") orelse t.len;
+        const key = t[0..key_end];
+        if (!std.mem.eql(u8, key, "outputs") and !std.mem.eql(u8, key, "output")) continue;
+        const rest = std.mem.trimStart(u8, t[key_end..], " \t");
+        if (rest.len != 0 and rest[0] == '=') {
+            log.warn("inline 'outputs = {{ ... }}' cannot be edited; rewrite it as [outputs.\"<name>\"] sections", .{});
+            return error.UnsupportedToml;
+        }
+    }
+}
+
+fn validateValueText(allocator: std.mem.Allocator, text: []const u8) !void {
+    const src = try std.fmt.allocPrint(allocator, "v = {s}", .{text});
+    defer allocator.free(src);
+    var parser = toml.Parser(toml.Table).init(allocator);
+    defer parser.deinit();
+    const result = parser.parseString(src) catch {
+        log.warn("--set value is not a valid TOML value: {s}", .{text});
+        return error.InvalidValue;
+    };
+    defer result.deinit();
+    if (result.value.get("v") == null) return error.InvalidValue;
+}
+
+/// Parse a TOML value literal and return its string payload (null when the
+/// value is not a string). Used to type-check `--set effect=…`,
+/// `--set theme=…` and `--set shader=…` before writing.
+pub fn parseStringValue(allocator: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    const src = try std.fmt.allocPrint(allocator, "v = {s}", .{text});
+    defer allocator.free(src);
+    var parser = toml.Parser(toml.Table).init(allocator);
+    defer parser.deinit();
+    const result = parser.parseString(src) catch return error.InvalidValue;
+    defer result.deinit();
+    const v = result.value.get("v") orelse return error.InvalidValue;
+    return switch (v) {
+        .string => |s| try allocator.dupe(u8, s),
+        else => null,
+    };
+}
+
+/// Pure text transform behind `--set`: returns the new file contents. The
+/// caller owns the returned slice.
+pub fn editConfig(allocator: std.mem.Allocator, contents: []const u8, sets: []const Set, opts: SetOptions) ![]u8 {
+    if (std.mem.indexOf(u8, contents, "\"\"\"") != null or std.mem.indexOf(u8, contents, "'''") != null)
+        return error.UnsupportedToml;
+    if (sets.len == 0) return allocator.dupe(u8, contents);
+    if (opts.output != null) try rejectInlineOutput(contents);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(allocator);
+    if (contents.len > 0) {
+        var body = contents;
+        if (body[body.len - 1] == '\n') body = body[0 .. body.len - 1];
+        var it = std.mem.splitScalar(u8, body, '\n');
+        while (it.next()) |line| try lines.append(allocator, line);
+    }
+
+    for (sets) |s| {
+        const value = std.mem.trim(u8, s.value, " \t");
+        if (value.len == 0) return error.InvalidValue;
+        try validateValueText(allocator, value);
+
+        const key_segs = try splitPath(arena, s.key);
+        const key_name = key_segs[key_segs.len - 1];
+
+        var sec_segs_buf: std.ArrayList([]const u8) = .empty;
+        if (opts.output) |out| {
+            if (out.len == 0) return error.BadKeyPath;
+            try sec_segs_buf.append(arena, "outputs");
+            try sec_segs_buf.append(arena, out);
+        }
+        for (key_segs[0 .. key_segs.len - 1]) |seg| try sec_segs_buf.append(arena, seg);
+        const sec_segs = sec_segs_buf.items;
+
+        const canonical = try canonicalPath(arena, sec_segs);
+        const secs = try scanSections(arena, lines.items);
+        const new_line = try formatKeyLine(arena, key_name, value);
+
+        var found: ?Section = null;
+        for (secs) |existing| {
+            if (std.mem.eql(u8, existing.key, canonical)) {
+                found = existing;
+                break;
+            }
+        }
+        if (found) |existing| {
+            if (findKeyLine(arena, lines.items, existing, key_name)) |li| {
+                lines.items[li] = new_line;
+            } else {
+                try lines.insert(allocator, insertionPoint(lines.items, existing), new_line);
+            }
+            continue;
+        }
+
+        // One header defines every implicit parent, and TOML forbids
+        // redefining a table later, so a new header goes immediately before
+        // the first deeper subsection that extends it.
+        var at: usize = lines.items.len;
+        for (secs) |existing| {
+            if (existing.header_line) |hl| {
+                if (isPathPrefix(canonical, existing.key)) {
+                    at = hl;
+                    break;
+                }
+            }
+        }
+        try lines.insert(allocator, at, try formatHeader(arena, sec_segs));
+        try lines.insert(allocator, at + 1, new_line);
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (lines.items, 0..) |line, i| {
+        if (i != 0) try out.append(allocator, '\n');
+        try out.appendSlice(allocator, line);
+    }
+    if (lines.items.len != 0) try out.append(allocator, '\n');
+    return out.toOwnedSlice(allocator);
+}
+
+/// Apply `sets` to the config file: one in-memory edit, one atomic
+/// temp-file + rename write, so a running daemon reloads once and sees either
+/// the old or the new contents.
+pub fn setValues(allocator: std.mem.Allocator, config_path: []const u8, sets: []const Set, opts: SetOptions) !void {
+    const contents: []u8 = iohelp.readFileAlloc(allocator, config_path, 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound => try allocator.alloc(u8, 0),
+        else => return err,
+    };
+    defer allocator.free(contents);
+
+    const out = try editConfig(allocator, contents, sets, opts);
+    defer allocator.free(out);
+
+    if (std.fs.path.dirname(config_path)) |dir| try iohelp.makePath(dir);
+    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{config_path});
+    defer allocator.free(tmp);
+    try iohelp.writeFile(tmp, out);
+    try iohelp.rename(tmp, config_path);
+}
+
+test "editConfig replaces a top-level key and keeps everything else" {
+    const src =
+        \\# keep me
+        \\effect = "particles"
+        \\theme = "Nord"   # untouched
+        \\
+        \\[particles]
+        \\count = 60
+        \\
+    ;
+    const sets = [_]Set{.{ .key = "effect", .value = "\"fire\"" }};
+    const out = try editConfig(std.testing.allocator, src, &sets, .{});
+    defer std.testing.allocator.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "# keep me") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "theme = \"Nord\"   # untouched") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "count = 60") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "effect = \"fire\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "effect = \"particles\"") == null);
+}
+
+test "editConfig inserts a missing top-level key before the first section" {
+    const src =
+        \\[transition]
+        \\duration = 0.25
+        \\
+    ;
+    const sets = [_]Set{.{ .key = "theme", .value = "\"Rosé Pine\"" }};
+    const out = try editConfig(std.testing.allocator, src, &sets, .{});
+    defer std.testing.allocator.free(out);
+
+    const theme_at = std.mem.indexOf(u8, out, "theme = \"Rosé Pine\"").?;
+    const section_at = std.mem.indexOf(u8, out, "[transition]").?;
+    try std.testing.expect(theme_at < section_at);
+    try std.testing.expect(std.mem.indexOf(u8, out, "duration = 0.25") != null);
+}
+
+test "editConfig creates outputs sections and edits nested keys" {
+    const src =
+        \\effect = "particles"
+        \\
+    ;
+    const first = [_]Set{
+        .{ .key = "effect", .value = "\"shadertoy\"" },
+        .{ .key = "shadertoy.channel0", .value = "\"/tmp/noise.png\"" },
+    };
+    const one = try editConfig(std.testing.allocator, src, &first, .{ .output = "DP-1" });
+    defer std.testing.allocator.free(one);
+
+    try std.testing.expect(std.mem.indexOf(u8, one, "[outputs.DP-1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, one, "[outputs.DP-1.shadertoy]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, one, "channel0 = \"/tmp/noise.png\"") != null);
+
+    // Second pass replaces in place and creates no duplicate header.
+    const second = [_]Set{.{ .key = "shadertoy.channel0", .value = "\"/tmp/other.png\"" }};
+    const two = try editConfig(std.testing.allocator, one, &second, .{ .output = "DP-1" });
+    defer std.testing.allocator.free(two);
+
+    try std.testing.expectEqual(
+        std.mem.count(u8, two, "[outputs.DP-1.shadertoy]"),
+        @as(usize, 1),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, two, "channel0 = \"/tmp/other.png\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, two, "/tmp/noise.png") == null);
+}
+
+test "editConfig accepts equivalent header spellings" {
+    const src =
+        \\[outputs.DP-1]
+        \\effect = "fire"
+        \\
+    ;
+    const sets = [_]Set{.{ .key = "effect", .value = "\"particles\"" }};
+    const out = try editConfig(std.testing.allocator, src, &sets, .{ .output = "DP-1" });
+    defer std.testing.allocator.free(out);
+
+    try std.testing.expectEqual(std.mem.count(u8, out, "[outputs.DP-1]"), @as(usize, 1));
+    try std.testing.expect(std.mem.indexOf(u8, out, "effect = \"particles\"") != null);
+}
+
+test "editConfig inserts a parent header before a deeper subsection" {
+    const src =
+        \\[outputs."DP-1".shadertoy]
+        \\channel0 = "/tmp/x.png"
+        \\
+    ;
+    const sets = [_]Set{.{ .key = "effect", .value = "\"shadertoy\"" }};
+    const out = try editConfig(std.testing.allocator, src, &sets, .{ .output = "DP-1" });
+    defer std.testing.allocator.free(out);
+
+    const parent_at = std.mem.indexOf(u8, out, "[outputs.DP-1]").?;
+    // The input's own header spelling is preserved verbatim.
+    const child_at = std.mem.indexOf(u8, out, "[outputs.\"DP-1\".shadertoy]").?;
+    try std.testing.expect(parent_at < child_at);
+    try std.testing.expect(std.mem.indexOf(u8, out, "effect = \"shadertoy\"") != null);
+
+    // And the result must still parse as TOML with both values.
+    var cfg = try parse(std.testing.allocator, out, "/tmp/test.toml");
+    defer deinit(&cfg, std.testing.allocator);
+    applyOutputOverride(&cfg, std.testing.allocator, "DP-1");
+    try std.testing.expectEqualStrings("shadertoy", cfg.effect);
+}
+
+test "editConfig quotes output names with dots" {
+    const sets = [_]Set{.{ .key = "effect", .value = "\"fire\"" }};
+    const out = try editConfig(std.testing.allocator, "", &sets, .{ .output = "HDMI.A.1" });
+    defer std.testing.allocator.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "[outputs.\"HDMI.A.1\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "effect = \"fire\"") != null);
+}
+
+test "editConfig rejects inline outputs tables and bad values" {
+    const inline_cfg = "outputs = { \"DP-1\" = { effect = \"fire\" } }\n";
+    const sets = [_]Set{.{ .key = "effect", .value = "\"particles\"" }};
+    try std.testing.expectError(
+        error.UnsupportedToml,
+        editConfig(std.testing.allocator, inline_cfg, &sets, .{ .output = "DP-1" }),
+    );
+
+    const bad = [_]Set{.{ .key = "effect", .value = "fire" }};
+    try std.testing.expectError(
+        error.InvalidValue,
+        editConfig(std.testing.allocator, "effect = \"particles\"\n", &bad, .{}),
+    );
+}
+
+test "editConfig batches several sets into one output" {
+    const src = "effect = \"particles\"\n";
+    const sets = [_]Set{
+        .{ .key = "effect", .value = "\"fire\"" },
+        .{ .key = "theme", .value = "\"Nord\"" },
+        .{ .key = "transition.duration", .value = "0.2" },
+    };
+    const out = try editConfig(std.testing.allocator, src, &sets, .{});
+    defer std.testing.allocator.free(out);
+
+    var cfg = try parse(std.testing.allocator, out, "/tmp/test.toml");
+    defer deinit(&cfg, std.testing.allocator);
+    try std.testing.expectEqualStrings("fire", cfg.effect);
+    try std.testing.expectEqualStrings("Nord", cfg.theme.?);
+    try std.testing.expectEqual(@as(f32, 0.2), cfg.transition_duration);
+}
+
+test "output overrides feed effect params, replacing the global section" {
+    const src =
+        \\[shadertoy]
+        \\channel0 = "/global.png"
+        \\audio = true
+        \\
+        \\[outputs."DP-1".shadertoy]
+        \\channel0 = "/dp1.png"
+        \\
+    ;
+    var cfg = try parse(std.testing.allocator, src, "/tmp/test.toml");
+    defer deinit(&cfg, std.testing.allocator);
+
+    try std.testing.expectEqualStrings("/global.png", effectParams(&cfg, "shadertoy").getString("channel0", null).?);
+
+    applyOutputOverride(&cfg, std.testing.allocator, "DP-1");
+    const p = effectParams(&cfg, "shadertoy");
+    try std.testing.expectEqualStrings("/dp1.png", p.getString("channel0", null).?);
+    // Replacement, not a key-by-key merge: `audio` is not inherited from the
+    // global section, matching the daemon's own precedence.
+    try std.testing.expect(!p.getBool("audio", false));
+}

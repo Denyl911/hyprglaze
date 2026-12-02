@@ -9,7 +9,9 @@ This document is the working contract: the CLI additions below are what the
 plugin is built against, so both sides can be implemented and tested
 independently.
 
-Status: plan, unshipped. Owner: fork (`Denyl911/hyprglaze`), proposed upstream.
+Status: M1-M3 implemented in this tree (`--set`, `--dump -j`, JSON
+inventories, reload debounce, per-instance status file, `--check-shader`);
+M4+ (the plugin) pending.
 
 ---
 
@@ -123,13 +125,13 @@ Surface
 
 ```
 hyprglaze --set KEY=VALUE [--set KEY=VALUE ...] [--output NAME] [--config PATH]
-hyprglaze --set --show ...
 ```
 
 - `--set` is repeatable and never starts the daemon; all sets in one
   invocation are applied in memory and written with **one** atomic rename.
-- `--output NAME` scopes its sets to `[outputs."NAME"]` (mirrors the daemon's
-  own flag name). Without it, sets are top-level.
+- `--output NAME` scopes **every** `--set` in that invocation to
+  `[outputs."NAME"]` (mirrors the daemon's own flag name); one output per
+  invocation, batch the keys for it. Without it, sets are top-level.
 - `--config PATH` selects the file, else the daemon's resolution order
   (`config_mod.resolveConfigPath`, falling back to
   `$XDG_CONFIG_HOME/hypr/hyprglaze.toml` / `~/.config/hypr/hyprglaze.toml`).
@@ -151,6 +153,10 @@ Key paths
   (case-insensitive, like `loadTheme`), `shader` a string (existence checked
   with a warning, not an error: shaders may be created later). Unknown keys
   are allowed (effect params evolve) but must still parse as TOML.
+- A file that does not parse, or that uses a construct the editor cannot
+  rewrite safely, is refused (`error.UnsupportedToml`) and left untouched: a
+  supervisor cannot use `--set` to repair a broken config, it reports the
+  error while the daemon keeps running the old one.
 - `--force` skips the registry/theme checks (scripted migrations).
 
 Editor algorithm (extends `setTheme`)
@@ -263,7 +269,7 @@ start, on each successful reload and on each failed apply, e.g.:
 ```json
 {"version":1,"pid":1234,"output":"DP-1","effect":"shadertoy",
  "shader":"/home/u/sh/Auroras.frag","theme":"Rosé Pine",
- "reload_seq":7,"ok":true,"error":null,"ts_ms":1794900000000}
+ "reload_seq":7,"ok":true,"last_error":null,"ts_ms":1794900000000}
 ```
 
 Why: a config write that parses but fails later (shader compile, palette
@@ -551,22 +557,27 @@ M4–M8 live in the plugin repo and only consume the contract.
 
 ---
 
-## 10. Open questions
+## 10. Decisions (closed)
 
-1. Status file location: `$XDG_RUNTIME_DIR/hyprglaze/<output>.json` (proposed)
-   vs `$XDG_STATE_HOME/hyprglaze/`. Runtime dir is per-boot and cleaned
-   automatically; state dir survives reboots and could show stale data. Keep
-   runtime-dir, delete on clean exit.
-2. Status file default-on vs opt-in (`--status-file`). Default-on costs one
-   file per instance and buys error visibility; propose default-on.
-3. Plugin ownership: personal repo (`Denyl911/…`) submitted to
-   `community-plugins`, or offer the plugin to the upstream author for
-   `slastra/…`. The CLI contract is neutral either way.
-4. Per-output channels UX: expose all four channels per output (as planned) or
-   only when `effect=shadertoy` for that output (less clutter). Planned:
-   show the tab only when the output's effect is shadertoy.
-5. Whether `--check-shader` ships with M2 or after M6 (only affects UX for
-   bad shader picks).
+1. **Status file location:** `$XDG_RUNTIME_DIR/hyprglaze/<output>.json`, deleted
+   on clean exit. Per-boot and cleaned automatically; a rebooted machine
+   cannot show stale "running" state. `--status-file PATH` overrides, an empty
+   value disables.
+2. **Status file default:** on. One small file per instance buys error
+   visibility for supervisors; the plugin treats a missing file with a live
+   pid as "starting/unknown" rather than an error.
+3. **Plugin ownership:** the plugin lives in its own repo
+   (`Denyl911/noctalia-hyprglaze`) and is submitted to
+   `noctalia-dev/community-plugins` (official-plugins is core-team only). The
+   CLI contract (`--set`, `--dump -j`, `--list-* -j`) is generic and proposed
+   upstream separately, so the plugin outlives this fork.
+4. **Shadertoy tab visibility:** shown only when the selected output's effect
+   is `shadertoy`; the Instance/Effect tabs cover everything else.
+5. **`--check-shader`:** lands with M3 (diagnostics), before the plugin needs
+   it in M6. Wrap-only when `glslangValidator` is absent; never required for a
+   normal apply.
+
+No open questions remain; M0 is closed by these decisions.
 
 ---
 

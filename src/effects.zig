@@ -6,6 +6,7 @@ const shader_mod = @import("core/shader.zig");
 const transition_mod = @import("core/transition.zig");
 const config_mod = @import("core/config.zig");
 const palette_mod = @import("core/palette.zig");
+const jsonout = @import("core/jsonout.zig");
 
 const particles = @import("effects/particles/context.zig");
 const windowglow = @import("effects/windowglow.zig");
@@ -241,7 +242,22 @@ pub const effect_names_csv: []const u8 = blk: {
 /// comptime from the Effect union so new effects show up automatically —
 /// underscores in field names are converted to hyphens for CLI style
 /// (e.g. `ai_buddy` → `ai-buddy`).
-pub fn listEffects() !void {
+pub fn listEffects(json: bool) !void {
+    if (json) {
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var arr = std.json.Array.init(arena);
+        inline for (@typeInfo(Effect).@"union".field_names) |f_name| {
+            var o: std.json.ObjectMap = .empty;
+            try o.put(arena, "name", .{ .string = comptime cliName(f_name) });
+            try o.put(arena, "default_shader", .{ .string = comptime shaderOf(f_name) });
+            try arr.append(.{ .object = o });
+        }
+        try jsonout.printJson(.{ .array = arr });
+        return;
+    }
+
     var stdout_buf: [64]u8 = undefined;
     const io = std.Io.Threaded.global_single_threaded.io();
     var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);

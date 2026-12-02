@@ -10,6 +10,9 @@ const geometry = @import("core/geometry.zig");
 const workspace_slide = @import("core/workspace_slide.zig");
 const window_anim = @import("core/window_anim.zig");
 const config_mod = @import("core/config.zig");
+const introspect_mod = @import("core/introspect.zig");
+const status_mod = @import("core/status.zig");
+const shadertoy_mod = @import("core/shadertoy.zig");
 const watcher_mod = @import("core/watcher.zig");
 const hypr_events = @import("core/hypr_events.zig");
 const effects = @import("effects.zig");
@@ -44,25 +47,40 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const cli = try cli_mod.parse(init.args.vector);
 
     if (cli.list_themes) {
-        try palette_mod.listThemes(allocator);
+        try palette_mod.listThemes(allocator, cli.json);
         return;
     }
     if (cli.list_effects) {
-        try effects.listEffects();
+        try effects.listEffects(cli.json);
         return;
     }
-    if (cli.set_theme) |name| {
-        const path = config_mod.resolveConfigPath(allocator) catch |err| switch (err) {
-            error.ConfigNotFound => blk: {
-                const home_z = std.c.getenv("HOME") orelse return error.NoHomeDir;
-                const home = std.mem.span(home_z);
-                break :blk try std.fmt.allocPrint(allocator, "{s}/.config/hypr/hyprglaze.toml", .{home});
-            },
-            else => return err,
-        };
+    if (cli.check_shader) |path| {
+        try runShaderCheck(allocator, path);
+        return;
+    }
+
+    // Config-file verbs: none of these start the daemon.
+    if (cli.dump or cli.set_count > 0 or cli.set_theme != null) {
+        if (cli.dump and cli.set_count > 0) {
+            log.err("--dump and --set are exclusive", .{});
+            return error.InvalidArgs;
+        }
+        if (cli.set_theme != null and cli.set_count > 0) {
+            log.err("--set-theme and --set are exclusive", .{});
+            return error.InvalidArgs;
+        }
+        const path = try resolveWritableConfigPath(allocator, &cli);
         defer allocator.free(path);
-        try config_mod.setTheme(allocator, path, name);
-        log.info("theme set to '{s}' in {s}", .{ name, path });
+        if (cli.set_theme) |name| {
+            try config_mod.setTheme(allocator, path, name);
+            log.info("theme set to '{s}' in {s}", .{ name, path });
+            return;
+        }
+        if (cli.dump) {
+            try introspect_mod.printDump(allocator, path, cli.output);
+            return;
+        }
+        try applySetArgs(allocator, path, &cli);
         return;
     }
 
@@ -172,6 +190,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     log.info("entering render loop", .{});
 
+    // Per-instance status for supervisors (the Noctalia plugin). Runtime dir,
+    // per-boot, removed on a clean exit; diagnostics only, so every write is
+    // best-effort.
+    const status_path = try status_mod.pathFor(allocator, cli.status_file, mon.outputName());
+    defer allocator.free(status_path);
+    defer status_mod.remove(status_path);
+    writeStatus(allocator, status_path, &cfg, mon.outputName(), 0, true, null);
+
     // Transition
     var trans = transition.TransitionState.init();
     trans.transition_duration = cfg.transition_duration;
@@ -223,6 +249,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var cached_focused_title_len: u8 = 0;
     var fps_timer = try iohelp.Timer.start();
     var timer = try iohelp.Timer.start();
+    // A config write arms the debounce; the reload runs once it has been
+    // quiet for 100ms, so a burst of writes rebuilds the effect once.
+    var pending_reload_since: ?f64 = null;
+    var reload_seq: u32 = 0;
 
     // Seed: bootstrap the focused-window address once via `j/activewindow`
     // because the event stream only carries future changes, never the
@@ -442,13 +472,24 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
 
         if (config_watcher) |*cw| {
-            if (cw.poll()) {
+            if (cw.poll()) pending_reload_since = timerSeconds(&timer);
+        }
+        if (pending_reload_since) |since| {
+            if (timerSeconds(&timer) - since >= 0.1) {
+                pending_reload_since = null;
                 log.info("config changed, reloading", .{});
+                var reload_ok = true;
                 reloadConfig(allocator, &cfg, &r, &trans, mon.outputName()) catch |err| {
+                    reload_ok = false;
                     log.warn("reload failed: {}", .{err});
+                    writeStatus(allocator, status_path, &cfg, mon.outputName(), reload_seq, false, @errorName(err));
                 };
-                configureSlide(&slide, detected.workspace, &cfg);
-                configureWindowAnim(&win_anims, detected.window, &cfg);
+                if (reload_ok) {
+                    reload_seq +%= 1;
+                    configureSlide(&slide, detected.workspace, &cfg);
+                    configureWindowAnim(&win_anims, detected.window, &cfg);
+                    writeStatus(allocator, status_path, &cfg, mon.outputName(), reload_seq, true, null);
+                }
             }
         }
 
@@ -825,6 +866,172 @@ fn installWatcher(ipc: *const hypr.HyprIpc, events: *hypr_events.HyprEvents) !vo
     try ipc.eval(watcher_lua);
     events.noteHeartbeat();
     log.info("lua watcher installed", .{});
+}
+
+/// Best-effort status snapshot for supervisors; `path` empty = disabled.
+fn writeStatus(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    cfg: *const config_mod.Config,
+    output: []const u8,
+    reload_seq: u32,
+    ok: bool,
+    err: ?[]const u8,
+) void {
+    if (path.len == 0) return;
+    const shader = if (cfg.shader.len != 0)
+        cfg.shader
+    else
+        (effects.Effect.defaultShaderFor(cfg.effect) orelse "");
+    status_mod.write(allocator, path, .{
+        .pid = std.os.linux.getpid(),
+        .output = output,
+        .effect = cfg.effect,
+        .shader = shader,
+        .theme = cfg.theme,
+        .reload_seq = reload_seq,
+        .ok = ok,
+        .last_error = err,
+        .ts_ms = iohelp.wallSeconds() * 1000,
+    });
+}
+
+/// `--check-shader PATH`: run the wrapper the daemon applies to a Shadertoy
+/// shader, then glslangValidator when it is on PATH. Exit 0 = accepted.
+fn runShaderCheck(allocator: std.mem.Allocator, path: []const u8) !void {
+    const raw = iohelp.readFileAlloc(allocator, path, 8 << 20) catch |err| {
+        log.err("cannot read shader '{s}': {}", .{ path, err });
+        return err;
+    };
+    defer allocator.free(raw);
+
+    const wrapped = shadertoy_mod.wrap(allocator, raw) catch |err| {
+        log.err("shader '{s}' rejected by the Shadertoy wrapper: {}", .{ path, err });
+        return err;
+    };
+    defer allocator.free(wrapped);
+
+    var tmp_buf: [96]u8 = undefined;
+    const tmp = std.fmt.bufPrint(&tmp_buf, "/tmp/hyprglaze-check-{d}.frag", .{std.os.linux.getpid()}) catch {
+        log.err("cannot build a temp path for shader validation", .{});
+        return error.NoSpaceLeft;
+    };
+    iohelp.writeFile(tmp, wrapped) catch |err| {
+        log.err("cannot write '{s}': {}", .{ tmp, err });
+        return err;
+    };
+    defer iohelp.deleteFile(tmp) catch {};
+
+    // `std.process.run` needs an Io that can spawn; the global single-threaded
+    // instance cannot (it returns error.OutOfMemory), so use a real Threaded.
+    var threaded: std.Io.Threaded = .init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const result = std.process.run(std.heap.smp_allocator, threaded.io(), .{
+        .argv = &.{ "glslangValidator", "-S", "frag", tmp },
+    }) catch |err| switch (err) {
+        error.FileNotFound => {
+            log.info("shader '{s}' wrapped OK (glslangValidator not installed — GLSL pass skipped)", .{path});
+            return;
+        },
+        else => {
+            log.warn("glslangValidator could not run: {} — only the wrapper was checked", .{err});
+            return;
+        },
+    };
+    defer std.heap.smp_allocator.free(result.stdout);
+    defer std.heap.smp_allocator.free(result.stderr);
+    if (!result.term.success()) {
+        log.err("glslangValidator rejected '{s}':\n{s}{s}", .{ path, result.stdout, result.stderr });
+        return error.ShaderRejected;
+    }
+    log.info("shader '{s}' wrapped and validated", .{path});
+}
+
+/// The config file the config-editing verbs operate on: `--config` when
+/// given, else the daemon's resolution order, else the default location (the
+/// file may not exist yet; `--set` creates it).
+fn resolveWritableConfigPath(allocator: std.mem.Allocator, cli: *const cli_mod.CliArgs) ![]const u8 {
+    if (cli.config_path) |p| return config_mod.expandHome(allocator, p);
+    return config_mod.resolveConfigPath(allocator) catch |err| switch (err) {
+        error.ConfigNotFound => blk: {
+            const home_z = std.c.getenv("HOME") orelse return error.NoHomeDir;
+            const home = std.mem.span(home_z);
+            break :blk try std.fmt.allocPrint(allocator, "{s}/.config/hypr/hyprglaze.toml", .{home});
+        },
+        else => return err,
+    };
+}
+
+fn applySetArgs(allocator: std.mem.Allocator, path: []const u8, cli: *const cli_mod.CliArgs) !void {
+    var sets: [cli_mod.max_sets]config_mod.Set = undefined;
+    var n: usize = 0;
+    for (cli.set[0..cli.set_count]) |raw_opt| {
+        const raw = raw_opt orelse continue;
+        const eq = std.mem.indexOfScalar(u8, raw, '=') orelse {
+            log.err("--set needs KEY=VALUE, got '{s}'", .{raw});
+            return error.InvalidArgs;
+        };
+        const key = std.mem.trim(u8, raw[0..eq], " \t");
+        const value = std.mem.trim(u8, raw[eq + 1 ..], " \t");
+        if (key.len == 0 or value.len == 0) {
+            log.err("--set needs KEY=VALUE, got '{s}'", .{raw});
+            return error.InvalidArgs;
+        }
+        try validateSetKey(allocator, key, value, cli.force);
+        sets[n] = .{ .key = key, .value = value };
+        n += 1;
+    }
+    config_mod.setValues(allocator, path, sets[0..n], .{ .output = cli.output }) catch |err| switch (err) {
+        error.UnsupportedToml => {
+            log.err("config file has a construct --set cannot edit safely; see the warning above", .{});
+            return err;
+        },
+        else => return err,
+    };
+    log.info("set {d} key(s) in {s}", .{ n, path });
+}
+
+/// `--set` values are TOML literals; a structural key must additionally be a
+/// quoted string, and `effect`/`theme` must exist unless `--force` is given.
+fn validateSetKey(allocator: std.mem.Allocator, key: []const u8, value: []const u8, force: bool) !void {
+    if (std.mem.indexOfScalar(u8, key, '.') != null) return; // effect params evolve freely
+    if (std.mem.eql(u8, key, "effect")) {
+        const name = try requireQuotedValue(allocator, key, value);
+        defer allocator.free(name);
+        if (!force and effects.Effect.defaultShaderFor(name) == null) {
+            log.err("unknown effect '{s}'. Available: {s}", .{ name, effects.effect_names_csv });
+            return error.UnknownEffect;
+        }
+    } else if (std.mem.eql(u8, key, "theme")) {
+        const name = try requireQuotedValue(allocator, key, value);
+        defer allocator.free(name);
+        if (!force and !(try palette_mod.hasTheme(allocator, name))) {
+            log.err("unknown theme '{s}' (see --list-themes)", .{name});
+            return error.ThemeNotFound;
+        }
+    } else if (std.mem.eql(u8, key, "shader")) {
+        const path = try requireQuotedValue(allocator, key, value);
+        defer allocator.free(path);
+        const expanded = config_mod.expandHome(allocator, path) catch null;
+        defer if (expanded) |e| allocator.free(e);
+        if (expanded) |e| {
+            if (!iohelp.exists(e)) log.warn("shader '{s}' does not exist yet", .{e});
+        }
+    }
+}
+
+fn requireQuotedValue(allocator: std.mem.Allocator, key: []const u8, value: []const u8) ![]const u8 {
+    const parsed = config_mod.parseStringValue(allocator, value) catch |err| switch (err) {
+        error.InvalidValue => {
+            log.err("--set {s} needs a quoted string value, e.g. --set '{s}=\"value\"'", .{ key, key });
+            return error.InvalidArgs;
+        },
+        else => return err,
+    };
+    return parsed orelse {
+        log.err("--set {s} needs a quoted string value, e.g. --set '{s}=\"value\"'", .{ key, key });
+        return error.InvalidArgs;
+    };
 }
 
 fn loadConfig(allocator: std.mem.Allocator, cli: *const cli_mod.CliArgs) !config_mod.Config {

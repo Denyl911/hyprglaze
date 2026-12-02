@@ -5,6 +5,10 @@
 
 const std = @import("std");
 
+/// Upper bound on `--set` per invocation. A Noctalia panel applies one
+/// output at a time (a handful of keys); the cap keeps CliArgs allocation-free.
+pub const max_sets = 32;
+
 pub const CliArgs = struct {
     output: ?[]const u8 = null,
     shader_path: ?[]const u8 = null,
@@ -12,6 +16,19 @@ pub const CliArgs = struct {
     config_path: ?[]const u8 = null,
     effect_name: ?[]const u8 = null,
     set_theme: ?[]const u8 = null,
+    /// Override for the per-instance status file; "" disables it.
+    status_file: ?[]const u8 = null,
+    /// Validate a Shadertoy shader (wrap + glslangValidator) and exit.
+    check_shader: ?[]const u8 = null,
+    /// Raw `KEY=VALUE` arguments, in order. Written as ONE atomic edit.
+    set: [max_sets]?[]const u8 = @splat(null),
+    set_count: u8 = 0,
+    /// `--set`: skip the effect/theme existence checks.
+    force: bool = false,
+    /// Print the effective config as JSON and exit.
+    dump: bool = false,
+    /// Machine-readable `--list-*` / `--dump` output.
+    json: bool = false,
     list_themes: bool = false,
     list_effects: bool = false,
     fps: bool = false,
@@ -29,6 +46,19 @@ pub const usage_text =
     \\  --shader PATH      Fragment shader path (overrides effect default)
     \\  --theme NAME       Gogh color scheme name
     \\  --set-theme NAME   Persist a theme to the config file and exit (hot-reloads)
+    \\  --set KEY=VALUE    Write KEY (dotted path, e.g. effect, shadertoy.audio)
+    \\                     into the config and exit. Repeatable; one atomic write.
+    \\                     Values are TOML literals: --set 'theme="Nord"'.
+    \\                     With --output NAME, KEY goes under [outputs."NAME"].
+    \\  --force            --set: skip effect/theme existence checks
+    \\  --dump             Print the effective config as JSON and exit
+    \\                     (with --output NAME: that output's resolved view)
+    \\  -j, --json         Machine-readable output for --list-* and --dump
+    \\  --status-file PATH Write per-instance status JSON here instead of
+    \\                     $XDG_RUNTIME_DIR/hyprglaze/<output>.json; "" disables
+    \\  --check-shader PATH
+    \\                     Wrap a Shadertoy shader and validate it (needs
+    \\                     glslangValidator for the GLSL pass) and exit
     \\  --list-themes      List available themes and exit
     \\  --list-effects     List available effects and exit
     \\  --fps              Log frames-per-second every second
@@ -36,8 +66,8 @@ pub const usage_text =
     \\
 ;
 
-const StrField = enum { config, effect, shader, theme, set_theme, output };
-const BoolField = enum { list_themes, list_effects, fps, help };
+const StrField = enum { config, effect, shader, theme, set_theme, set, output, status_file, check_shader };
+const BoolField = enum { list_themes, list_effects, dump, json, force, fps, help };
 
 fn strField(key: []const u8) ?StrField {
     const map = [_]struct { []const u8, StrField }{
@@ -46,7 +76,10 @@ fn strField(key: []const u8) ?StrField {
         .{ "--shader", .shader },
         .{ "--theme", .theme },
         .{ "--set-theme", .set_theme },
+        .{ "--set", .set },
         .{ "--output", .output },
+        .{ "--status-file", .status_file },
+        .{ "--check-shader", .check_shader },
     };
     for (map) |e| if (std.mem.eql(u8, key, e[0])) return e[1];
     return null;
@@ -56,6 +89,10 @@ fn boolField(key: []const u8) ?BoolField {
     const map = [_]struct { []const u8, BoolField }{
         .{ "--list-themes", .list_themes },
         .{ "--list-effects", .list_effects },
+        .{ "--dump", .dump },
+        .{ "--json", .json },
+        .{ "-j", .json },
+        .{ "--force", .force },
         .{ "--fps", .fps },
         .{ "--help", .help },
         .{ "-h", .help },
@@ -96,6 +133,16 @@ pub fn parse(argv: []const [*:0]const u8) !CliArgs {
                 .theme => out.theme_name = v,
                 .set_theme => out.set_theme = v,
                 .output => out.output = v,
+                .status_file => out.status_file = v,
+                .check_shader => out.check_shader = v,
+                .set => {
+                    if (out.set_count >= max_sets) {
+                        std.log.err("too many --set arguments (max {d})", .{max_sets});
+                        return error.TooManySets;
+                    }
+                    out.set[out.set_count] = v;
+                    out.set_count += 1;
+                },
             }
             continue;
         }
@@ -107,6 +154,9 @@ pub fn parse(argv: []const [*:0]const u8) !CliArgs {
         switch (bk) {
             .list_themes => out.list_themes = true,
             .list_effects => out.list_effects = true,
+            .dump => out.dump = true,
+            .json => out.json = true,
+            .force => out.force = true,
             .fps => out.fps = true,
             .help => {
                 // Plain stdout, not the log: help is program output.
@@ -131,4 +181,21 @@ test "parse reads --key value, --key=value and flags without copying" {
     try std.testing.expect(a.theme_name == null);
     // Borrowed straight from argv.
     try std.testing.expectEqual(@intFromPtr(argv[2]), @intFromPtr(a.effect_name.?.ptr));
+}
+
+test "parse collects repeated --set and machine-readable flags" {
+    const argv = [_][*:0]const u8{
+        "hyprglaze", "--set", "effect=\"fire\"", "--set=theme=\"Nord\"",
+        "--output",  "DP-1",  "--force",           "--dump",
+        "-j",
+    };
+    const a = try parse(&argv);
+    try std.testing.expectEqual(@as(u8, 2), a.set_count);
+    try std.testing.expectEqualStrings("effect=\"fire\"", a.set[0].?);
+    try std.testing.expectEqualStrings("theme=\"Nord\"", a.set[1].?);
+    try std.testing.expectEqualStrings("DP-1", a.output.?);
+    try std.testing.expect(a.force);
+    try std.testing.expect(a.dump);
+    try std.testing.expect(a.json);
+    try std.testing.expect(!a.list_effects);
 }

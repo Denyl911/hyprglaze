@@ -373,3 +373,26 @@ hyprglaze --output "HDMI-A-1"
 
 `output = "..."` at the top level is still the monitor name for a single
 instance and is never taken from an override. Overrides apply on reload.
+
+Nested tables are overridable the same way, and an output's section
+**replaces** its global counterpart rather than merging key by key. This is
+how two monitors run the same effect with different inputs:
+
+```toml
+[shadertoy]
+channel0 = "~/.local/share/noise.png"
+
+[outputs."DP-1".shadertoy]
+channel0 = "~/.local/share/aurora.png"
+audio = false
+```
+
+Tools and panels should not rewrite the file by hand. `--set` performs one
+atomic, comment-preserving edit and a running daemon reloads it; `--dump -j`
+prints the effective configuration (schema v1, overrides resolved):
+
+```sh
+hyprglaze --set 'effect="fire"' --set 'theme="Nord"'
+hyprglaze --output DP-1 --set 'shadertoy.channel0="~/.local/share/x.png"'
+hyprglaze --dump -j
+```

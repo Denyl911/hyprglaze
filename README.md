@@ -132,6 +132,27 @@ end)
 
 Without `--output` the wallpaper lands on the monitor that has focus at startup.
 
+## Scripting and desktop shells
+
+The running daemon is configured through the TOML file. These verbs edit or
+read it without a control socket, and every write is atomic and
+comment-preserving, so a running instance hot-reloads it immediately:
+
+```sh
+hyprglaze --set 'effect="fire"'                          # one key
+hyprglaze --output DP-1 --set 'shadertoy.audio=true'     # under [outputs."DP-1"]
+hyprglaze --dump -j                                      # effective config (JSON)
+hyprglaze --list-effects -j                              # inventories for UIs
+hyprglaze --list-themes -j
+hyprglaze --check-shader shader.frag                     # wrap + glslangValidator
+```
+
+Every instance writes `$XDG_RUNTIME_DIR/hyprglaze/<output>.json` (pid, effect,
+theme, `reload_seq`, `ok`/`last_error`) for supervisors, removed on a clean
+exit; `--status-file ""` disables it.
+[docs/noctalia-integration.md](docs/noctalia-integration.md) covers the
+Noctalia plugin design built on these verbs.
+
 A templated systemd unit is packaged as well (`systemctl --user enable --now hyprglaze@DP-1`),
 but it is `WantedBy=graphical-session.target`, which only something like uwsm
 reaches. If Hyprland is started directly, from a display manager or a
