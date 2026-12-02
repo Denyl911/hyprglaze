@@ -154,6 +154,13 @@ context and writes a PNG plus a sidecar `<png>.json` with `stddev`/`blank`
 (a few effects render flat headlessly). `--preview-size WxH` and
 `--preview-frames N` tune it; the Noctalia plugin uses this for thumbnails.
 
+Bundled shaders resolve relative to the CWD, `/usr/share/hyprglaze`, then
+`$XDG_DATA_HOME/hyprglaze`, `~/.local/share/hyprglaze` and the executable's
+own prefix — so a `--prefix ~/.local` install and headless previews work from
+any directory. A `~/.config/hyprglaze/themes.json` is **merged** over the
+bundled themes (same name overrides), which is how generated themes such as a
+live shell palette can be added without hiding the rest.
+
 Every instance writes `$XDG_RUNTIME_DIR/hyprglaze/<output>.json` (pid, effect,
 theme, `reload_seq`, `ok`/`last_error`) for supervisors, removed on a clean
 exit; `--status-file ""` disables it.

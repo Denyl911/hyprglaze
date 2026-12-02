@@ -110,6 +110,13 @@ pub fn rename(old: []const u8, new: []const u8) !void {
 
 /// mkdir -p.
 pub fn makePath(path: []const u8) !void {
+    // createDirPath refuses a path whose existing component is a symlink
+    // (kind != .directory); a dotfiles ~/.config/hypr commonly is one. If the
+    // path already resolves to a directory there is nothing to create.
+    if (std.Io.Dir.cwd().openDir(io(), path, .{})) |dir| {
+        dir.close(io());
+        return;
+    } else |_| {}
     try std.Io.Dir.cwd().createDirPath(io(), path);
 }
 
@@ -130,8 +137,40 @@ pub const system_data_dir = "/usr/share/hyprglaze";
 pub fn resolveDataPath(path: []const u8, buf: *[512]u8) ?[]const u8 {
     if (exists(path)) return path;
     if (std.fs.path.isAbsolute(path)) return null;
-    const full = std.fmt.bufPrint(buf, "{s}/{s}", .{ system_data_dir, path }) catch return null;
-    return if (exists(full)) full else null;
+
+    // System install, then per-user data dirs, then the executable's prefix.
+    // The latter two make a `--prefix ~/.local` install usable from any CWD,
+    // which is what headless previews (started by the Noctalia plugin, whose
+    // CWD is its own) depend on for bundled shaders.
+    if (std.fmt.bufPrint(buf, "{s}/{s}", .{ system_data_dir, path }) catch null) |full| {
+        if (exists(full)) return full;
+    }
+    if (std.c.getenv("XDG_DATA_HOME")) |xdg_z| {
+        const xdg = std.mem.span(xdg_z);
+        if (xdg.len > 0) {
+            if (std.fmt.bufPrint(buf, "{s}/hyprglaze/{s}", .{ xdg, path }) catch null) |full| {
+                if (exists(full)) return full;
+            }
+        }
+    }
+    if (std.c.getenv("HOME")) |home_z| {
+        const home = std.mem.span(home_z);
+        if (std.fmt.bufPrint(buf, "{s}/.local/share/hyprglaze/{s}", .{ home, path }) catch null) |full| {
+            if (exists(full)) return full;
+        }
+    }
+    var exe_buf: [512]u8 = undefined;
+    if (std.process.executablePath(io(), &exe_buf)) |exe_len| {
+        const exe = exe_buf[0..exe_len];
+        if (std.fs.path.dirname(exe)) |bin_dir| {
+            if (std.fs.path.dirname(bin_dir)) |prefix| {
+                if (std.fmt.bufPrint(buf, "{s}/share/hyprglaze/{s}", .{ prefix, path }) catch null) |full| {
+                    if (exists(full)) return full;
+                }
+            }
+        }
+    } else |_| {}
+    return null;
 }
 
 test "file helpers take relative paths" {

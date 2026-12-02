@@ -74,12 +74,94 @@ fn readThemesData(allocator: std.mem.Allocator) !ThemesData {
 
     if (override_path) |p| {
         if (iohelp.readFileAlloc(allocator, p, 64 * 1024 * 1024)) |data| {
-            log.info("using theme override: {s}", .{p});
-            return .{ .data = data, .owned = true };
+            defer allocator.free(data);
+            // MERGE, not replace: the override file is where tooling drops
+            // generated themes (e.g. a live palette), and replacing the whole
+            // list would make every bundled theme vanish. Override entries
+            // come first so a user's version wins over the bundled one.
+            if (mergeThemes(allocator, embedded_themes_json, data)) |merged| {
+                log.info("using theme override: {s}", .{p});
+                return .{ .data = merged, .owned = true };
+            } else |err| {
+                log.warn("theme override '{s}' is unusable ({}); using bundled themes", .{ p, err });
+            }
         } else |_| {}
     }
 
     return .{ .data = embedded_themes_json, .owned = false };
+}
+
+/// Concatenate two theme arrays: entries from `override` first (they win on a
+/// name collision, case-insensitively), then the bundled entries they do not
+/// shadow. Invalid override data is an error, never a silent wipe.
+fn mergeThemes(allocator: std.mem.Allocator, embedded: []const u8, override: []const u8) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base = try std.json.parseFromSlice(std.json.Value, arena, embedded, .{});
+    const over = try std.json.parseFromSlice(std.json.Value, arena, override, .{});
+    if (base.value != .array or over.value != .array) return error.InvalidThemes;
+
+    var out = std.json.Array.init(arena);
+    var seen = std.StringHashMap(void).init(arena);
+
+    for (over.value.array.items) |item| {
+        if (item != .object) continue;
+        const name = item.object.get("name") orelse continue;
+        if (name != .string) continue;
+        const key = try arena.dupe(u8, name.string);
+        try seen.put(key, {});
+        try out.append(item);
+    }
+    for (base.value.array.items) |item| {
+        if (item != .object) {
+            try out.append(item);
+            continue;
+        }
+        const name = item.object.get("name") orelse {
+            try out.append(item);
+            continue;
+        };
+        if (name != .string) {
+            try out.append(item);
+            continue;
+        }
+        var shadowed = false;
+        var it = seen.keyIterator();
+        while (it.next()) |key| {
+            if (std.ascii.eqlIgnoreCase(key.*, name.string)) {
+                shadowed = true;
+                break;
+            }
+        }
+        if (!shadowed) try out.append(item);
+    }
+
+    return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .array = out }, .{});
+}
+
+test "mergeThemes: override wins by name and keeps the bundled rest" {
+    const embedded = "[{\"name\":\"A\",\"background\":\"#111111\"},{\"name\":\"B\",\"background\":\"#222222\"}]";
+    const override = "[{\"name\":\"a\",\"background\":\"#999999\"},{\"name\":\"Live\",\"background\":\"#333333\"}]";
+    const merged = try mergeThemes(std.testing.allocator, embedded, override);
+    defer std.testing.allocator.free(merged);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, merged, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 3), arr.len);
+    try std.testing.expectEqualStrings("a", arr[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("#999999", arr[0].object.get("background").?.string);
+    try std.testing.expectEqualStrings("Live", arr[1].object.get("name").?.string);
+    try std.testing.expectEqualStrings("B", arr[2].object.get("name").?.string);
+}
+
+test "mergeThemes rejects a non-array override" {
+    try std.testing.expectError(
+        error.InvalidThemes,
+        mergeThemes(std.testing.allocator, "[]", "{}"),
+    );
 }
 
 pub fn loadTheme(allocator: std.mem.Allocator, theme_name: []const u8) !Palette {

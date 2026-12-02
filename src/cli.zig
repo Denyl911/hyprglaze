@@ -65,6 +65,10 @@ pub const usage_text =
     \\  --check-shader PATH
     \\                     Wrap a Shadertoy shader and validate it (needs
     \\                     glslangValidator for the GLSL pass) and exit
+    \\  --preview PATH     Render the effect (with --effect/--shader/--theme)
+    \\                     headlessly to PATH as PNG and exit
+    \\  --preview-size WxH Preview size in pixels (default 640x360)
+    \\  --preview-frames N Simulated frames before the preview is captured
     \\  --list-themes      List available themes and exit
     \\  --list-effects     List available effects and exit
     \\  --fps              Log frames-per-second every second
