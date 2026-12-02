@@ -12,7 +12,7 @@ has the short version.
 # Effects: particles, windowglow, concentric, fluid, starfield,
 #          visualizer, milkdrop, glitch, buddy, ai-buddy, tide, fire, swarm,
 #          voltaic, moire, ivy, whorl, weft, crystal, fur, amorphous, laser,
-#          flux, coral
+#          flux, coral, cellbloom, orbs, memphis, darkwave, skein
 effect = "fluid"
 theme = "Rosé Pine"
 # output = "DP-1"     # monitor to render on; default is the focused one
@@ -128,6 +128,12 @@ max_calls_per_minute = 6
 start_hour = 6.0      # hour at which the tide is empty
 end_hour   = 24.0     # hour at which the tide is full
 
+[fire]
+height = 1.0          # flame height multiplier (0.3-3.0); the focused window burns taller
+smoke = 1.0           # how much smoke the flames give off (0 for none, up to 3.0)
+floor = 1.0           # flames along the bottom of the screen (0 for none, up to 1.5)
+glow = 1.0            # light the fire throws on its surroundings (0 for none, up to 3.0)
+
 [voltaic]
 arc_rate = 1.0        # ambient strike frequency multiplier
 # music = true        # beats drive discharges; false = no capture, ambient arcs only
@@ -156,6 +162,62 @@ music = true          # bass swells the folds, pulses of light run along them an
 # sink = "..."        # PulseAudio monitor source (auto-detected by default)
 # map = true          # diagnostic: feed rate along x, kill rate along y (Pearson's map)
 
+[cellbloom]
+size = 1.0            # how big a full grown cell is (0.6-2.5); smaller means more of them, up to 512
+speed = 1.0           # pace of the culture's life: feeding, growth, division, starving (0 = still, up to 4)
+color = 5             # the cells' color, as a palette slot: the accent fur uses (-1 = the foreground)
+lens = 1.0            # how much of the microscope shows: out-of-focus dust on the glass, and grain
+                      #   (0 = a clean view, up to 3)
+light = "focus"       # where the lamp is: "focus" = behind the focused window, fading over to the next
+                      #   when focus moves; "cursor" = carried by the cursor; "fixed" = off the upper left
+music = true          # loud music quickens the culture and feeds it; each beat sets a few full-grown cells
+                      #   dividing; each cell's light drifts slowly with its own band. Nothing blinks
+# sink = "..."        # PulseAudio monitor source (auto-detected by default)
+
+[orbs]
+size = 1.0            # how big the spheres are (0.7-1.4)
+speed = 1.0           # how fast the field slides toward the eye (0 = still, up to 6)
+key = 5               # the lamp's color, as a palette slot, paled toward the foreground (-1 = the foreground)
+fill = 4              # the color of the dim light in the shadows, as a palette slot
+blur = 1.0            # how shallow the focus is: soft outlines near and far (0 = everything sharp, up to 3)
+grain = 1.0           # film grain over the picture (0 = none, up to 3)
+light = "focus"       # where the lamp is: "focus" = behind the focused window, fading over to the next
+                      #   when focus moves; "cursor" = carried by the cursor; "fixed" = off to the right
+music = true          # each sphere swells a little with its own band; a loud passage quickens the slide
+# sink = "..."        # PulseAudio monitor source (auto-detected by default)
+
+[memphis]
+size = 1.0            # how big the shapes are (0.6-1.6); smaller means more of them
+speed = 1.0           # how fast the sheets of shapes drift (0 = still, up to 6)
+ink = 5               # the color of the shapes, as a palette slot (-1 = the foreground)
+paper = -1            # the color behind them, as a palette slot (-1 = the background)
+tint = 0.24           # how much of the ink is mixed into the paper (0 = plain paper, up to 1)
+music = true          # each dot field swells and each zigzag stretches with its own band; a loud
+                      #   passage quickens the drift
+# sink = "..."        # PulseAudio monitor source (auto-detected by default)
+
+[darkwave]
+size = 1.0            # how far apart the lamps are (0.5-3); 1 is sixty rows up the screen
+speed = 1.0           # how fast the swell drifts and the lamps change (0 = still, up to 6)
+color = 0.45          # the share of lamps that wake in a theme color rather than white (0-1)
+glow = 1.0            # how strong the halos round the brightest lamps are (0 = none, up to 3)
+music = true          # each color has a band of the spectrum to itself (red lowest, then yellow, green,
+                      #   cyan, blue, magenta) and its lamps wake while that band is loud; white lamps keep
+                      #   to the swell; each beat pushes the swell forward
+# sink = "..."        # PulseAudio monitor source (auto-detected by default)
+
+[skein]
+size = 1.0            # how far the lobes stand off the middle (0.4-1.8)
+speed = 1.0           # how fast the waves travel (0 = still, up to 6)
+lines = 1.0           # how many lines a ribbon has: 1 is 28 in one and 20 in the other (0.3-2.5)
+width = 1.0           # how thick a line is: 1 is an eighth of a percent of the screen's height (0.3-4)
+from = 5              # the color at the left, as a palette slot (-1 = the foreground)
+to = 4                # the color at the right, as a palette slot
+pale = 0.25           # how far both colors are paled toward the foreground (0-1)
+music = true          # each wave swells with its own band (the bass heavily, the top quickly), and the
+                      #   top bands run fine ripples along the edges
+# sink = "..."        # PulseAudio monitor source (auto-detected by default)
+
 [glitch]
 lines = 720           # feedback loop's video resolution in lines (120-2160); fewer = chunkier
 # music = true        # music speeds the bends up and kicks throw extra ones in
@@ -168,14 +230,10 @@ brightness = 1.0      # foliage glow multiplier
 # sink = "..."        # PulseAudio monitor source (auto-detected by default)
 
 [swarm]
-count = 240           # birds (max 256)
-speed = 220.0         # base flight speed (px/s)
-perception = 240.0    # neighbor sense radius
-separation = 54.0     # bird spacing; larger means bigger formations
-mute = 0.55           # ink saturation: 0 = full palette color, 1 = greyscale
-pixel = 30.0          # block size in px; 1.0 = full-res smooth rendering
-contour = false       # true = topographic isoline mode instead of blocks
-# music = true        # beats send the hawk; silence settles the birds
+count = 4000          # starlings (max 8192)
+speed = 300.0         # cruise speed, px/s on a 1440-line screen
+roost = true          # in quiet the flock comes down to roost on window tops, then flies again
+# music = true        # bass draws the flock tight, kicks send a wave through it, sound keeps it up
 # sink = "..."        # PulseAudio monitor source (auto-detected by default)
 ```
 
