@@ -150,12 +150,25 @@ pub fn wrap(allocator: std.mem.Allocator, raw: []const u8) ![:0]u8 {
     // `#line` makes the compiler report the body's own line numbers (source
     // string 0) instead of the wrapper's. The footer gets source string 1,
     // so an error there is visibly ours.
+    //
+    // A shader file may end without a newline (15 of the bundled kde library
+    // do); appending `#line` straight after the last token makes it a
+    // preprocessor directive preceded by tokens, which GLSL rejects with
+    // "preprocessor directive cannot be preceded by another token".
+    const sep: []const u8 = if (body.len > 0 and body[body.len - 1] != '\n') "\n" else "";
     return std.fmt.allocPrintSentinel(
         allocator,
-        "{s}{s}{s}#line 1 0\n{s}#line 1 1\n{s}",
-        .{ version, extensions, header_rest, body, footer },
+        "{s}{s}{s}#line 1 0\n{s}{s}#line 1 1\n{s}",
+        .{ version, extensions, header_rest, body, sep, footer },
         0,
     );
+}
+
+test "wrap separates the footer from a body without a trailing newline" {
+    const wrapped = try wrap(std.testing.allocator, "void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }");
+    defer std.testing.allocator.free(wrapped);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "}#line") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "}\n#line 1 1") != null);
 }
 
 /// Move every top-level `#extension` line from `src` into a prelude buffer
