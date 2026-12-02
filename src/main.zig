@@ -11,6 +11,7 @@ const workspace_slide = @import("core/workspace_slide.zig");
 const window_anim = @import("core/window_anim.zig");
 const config_mod = @import("core/config.zig");
 const introspect_mod = @import("core/introspect.zig");
+const preview_mod = @import("preview.zig");
 const status_mod = @import("core/status.zig");
 const shadertoy_mod = @import("core/shadertoy.zig");
 const watcher_mod = @import("core/watcher.zig");
@@ -56,6 +57,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     if (cli.check_shader) |path| {
         try runShaderCheck(allocator, path);
+        return;
+    }
+    if (cli.preview_path) |out_path| {
+        try runPreview(allocator, &cli, out_path);
         return;
     }
 
@@ -945,6 +950,80 @@ fn runShaderCheck(allocator: std.mem.Allocator, path: []const u8) !void {
         return error.ShaderRejected;
     }
     log.info("shader '{s}' wrapped and validated", .{path});
+}
+
+/// `--preview`: render one effect/shader headlessly. Runs before any Wayland
+/// or Hyprland setup, so it works from a plain terminal (and from Noctalia's
+/// service, which has no compositor connection of its own).
+fn runPreview(allocator: std.mem.Allocator, cli: *const cli_mod.CliArgs, out_path: []const u8) !void {
+    var cfg = try loadConfig(allocator, cli);
+    defer config_mod.deinit(&cfg, allocator);
+
+    const default_shader = effects.Effect.defaultShaderFor(cfg.effect) orelse {
+        log.err("unknown effect: '{s}'. Available: {s}", .{ cfg.effect, effects.effect_names_csv });
+        return error.UnknownEffect;
+    };
+    const shader_path = if (cfg.shader.len > 0) cfg.shader else default_shader;
+    const expanded = try config_mod.expandHome(allocator, shader_path);
+    defer allocator.free(expanded);
+
+    const frag_source = renderer_mod.loadShader(allocator, expanded, cfg.effect) catch |err| {
+        log.err("failed to load shader '{s}': {}", .{ expanded, err });
+        return err;
+    };
+    defer allocator.free(frag_source);
+
+    var pal: ?palette_mod.Palette = null;
+    if (cfg.theme) |theme_name| {
+        pal = palette_mod.loadTheme(allocator, theme_name) catch |err| {
+            log.err("failed to load theme '{s}': {}", .{ theme_name, err });
+            return err;
+        };
+    }
+
+    const size = try previewSize(cli.preview_size);
+    const frames = try previewFrames(cli.preview_frames);
+    try preview_mod.render(allocator, &cfg, pal, expanded, frag_source, .{
+        .width = size.w,
+        .height = size.h,
+        .frames = frames,
+    }, out_path);
+}
+
+const PreviewSize = struct { w: u32, h: u32 };
+
+fn previewFrames(text: ?[]const u8) !u32 {
+    const raw = text orelse return 240;
+    const n = std.fmt.parseInt(u32, raw, 10) catch {
+        log.err("--preview-frames wants a frame count, got '{s}'", .{raw});
+        return error.InvalidArgs;
+    };
+    if (n < 1 or n > 3600) {
+        log.err("--preview-frames out of range (1..3600)", .{});
+        return error.InvalidArgs;
+    }
+    return n;
+}
+
+fn previewSize(text: ?[]const u8) !PreviewSize {
+    const raw = text orelse return .{ .w = 640, .h = 360 };
+    const sep = std.mem.indexOfScalar(u8, raw, 'x') orelse {
+        log.err("--preview-size wants WxH, got '{s}'", .{raw});
+        return error.InvalidArgs;
+    };
+    const w = std.fmt.parseInt(u32, raw[0..sep], 10) catch {
+        log.err("--preview-size wants WxH, got '{s}'", .{raw});
+        return error.InvalidArgs;
+    };
+    const h = std.fmt.parseInt(u32, raw[sep + 1 ..], 10) catch {
+        log.err("--preview-size wants WxH, got '{s}'", .{raw});
+        return error.InvalidArgs;
+    };
+    if (w < 32 or h < 32 or w > 3840 or h > 2160) {
+        log.err("--preview-size out of range (32..3840 x 32..2160)", .{});
+        return error.InvalidArgs;
+    }
+    return .{ .w = w, .h = h };
 }
 
 /// The config file the config-editing verbs operate on: `--config` when

@@ -140,6 +140,52 @@ pub const Renderer = struct {
         };
     }
 
+    /// Build the pipeline on a headless surfaceless context, for previews.
+    /// No Wayland, no surface: the caller binds an FBO and reads pixels.
+    pub fn initHeadless(
+        allocator: std.mem.Allocator,
+        cfg: *const config_mod.Config,
+        width: f32,
+        height: f32,
+        pal: ?palette_mod.Palette,
+        shader_path: []const u8,
+        frag_source: [:0]const u8,
+    ) !Renderer {
+        var egl = try egl_mod.EglState.initSurfaceless();
+        errdefer egl.deinit();
+
+        var effect = effects.Effect.init(cfg.effect, allocator, width, height, cfg) catch |err| {
+            log.err("effect init failed: {}", .{err});
+            return err;
+        };
+        errdefer effect.deinit();
+
+        const path = try allocator.dupe(u8, shader_path);
+        errdefer allocator.free(path);
+
+        var prog = shader_mod.ShaderProgram.init(frag_source) catch |err| {
+            log.err("shader compilation failed: {}", .{err});
+            return err;
+        };
+        errdefer prog.deinit();
+        if (pal) |*p| prog.setPalette(p);
+
+        return .{
+            .allocator = allocator,
+            .cfg = cfg,
+            .egl = egl,
+            .prog = prog,
+            .effect = effect,
+            .effect_name = effect.cliNameOf(),
+            .pal = pal,
+            .shader_path = path,
+            .gl_live = true,
+            .width = width,
+            .height = height,
+            .scale = 1.0,
+        };
+    }
+
     /// Effect, then program, then context: each GL object is released while
     /// the context that owns it is still current.
     pub fn deinit(self: *Renderer) void {
@@ -375,13 +421,19 @@ pub const Renderer = struct {
     /// new effect is built before the old one is torn down, so if it fails
     /// the running effect stays intact.
     pub fn applyConfig(self: *Renderer, old: *const config_mod.Config, new: *const config_mod.Config) !void {
-        if (!strEql(old.theme, new.theme)) {
-            if (new.theme) |theme_name| {
-                self.pal = try palette_mod.loadTheme(self.allocator, theme_name);
+        // Reload the palette whenever a theme is set, not only when the name
+        // changes: themes.json can be rewritten under the same name (a theme
+        // generated from the shell's live palette), and a name compare would
+        // silently keep the old colors. Palette is a plain struct, no free.
+        if (new.theme) |theme_name| {
+            self.pal = try palette_mod.loadTheme(self.allocator, theme_name);
+            if (strEql(old.theme, new.theme)) {
                 log.info("theme reloaded: {s}", .{theme_name});
             } else {
-                self.pal = null;
+                log.info("theme switched: {s}", .{theme_name});
             }
+        } else {
+            self.pal = null;
         }
 
         const fresh = effects.Effect.init(new.effect, self.allocator, self.width, self.height, new) catch |err| {

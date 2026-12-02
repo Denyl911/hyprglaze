@@ -20,6 +20,12 @@ pub const CliArgs = struct {
     status_file: ?[]const u8 = null,
     /// Validate a Shadertoy shader (wrap + glslangValidator) and exit.
     check_shader: ?[]const u8 = null,
+    /// Render one effect/shader to a PNG headlessly and exit.
+    preview_path: ?[]const u8 = null,
+    /// WxH for --preview (default 640x360).
+    preview_size: ?[]const u8 = null,
+    /// Simulated frames for --preview (default 240).
+    preview_frames: ?[]const u8 = null,
     /// Raw `KEY=VALUE` arguments, in order. Written as ONE atomic edit.
     set: [max_sets]?[]const u8 = @splat(null),
     set_count: u8 = 0,
@@ -66,7 +72,7 @@ pub const usage_text =
     \\
 ;
 
-const StrField = enum { config, effect, shader, theme, set_theme, set, output, status_file, check_shader };
+const StrField = enum { config, effect, shader, theme, set_theme, set, output, status_file, check_shader, preview, preview_size, preview_frames };
 const BoolField = enum { list_themes, list_effects, dump, json, force, fps, help };
 
 fn strField(key: []const u8) ?StrField {
@@ -80,6 +86,9 @@ fn strField(key: []const u8) ?StrField {
         .{ "--output", .output },
         .{ "--status-file", .status_file },
         .{ "--check-shader", .check_shader },
+        .{ "--preview", .preview },
+        .{ "--preview-size", .preview_size },
+        .{ "--preview-frames", .preview_frames },
     };
     for (map) |e| if (std.mem.eql(u8, key, e[0])) return e[1];
     return null;
@@ -135,6 +144,9 @@ pub fn parse(argv: []const [*:0]const u8) !CliArgs {
                 .output => out.output = v,
                 .status_file => out.status_file = v,
                 .check_shader => out.check_shader = v,
+                .preview => out.preview_path = v,
+                .preview_size => out.preview_size = v,
+                .preview_frames => out.preview_frames = v,
                 .set => {
                     if (out.set_count >= max_sets) {
                         std.log.err("too many --set arguments (max {d})", .{max_sets});
@@ -198,4 +210,16 @@ test "parse collects repeated --set and machine-readable flags" {
     try std.testing.expect(a.dump);
     try std.testing.expect(a.json);
     try std.testing.expect(!a.list_effects);
+}
+
+test "parse collects preview verbs" {
+    const argv = [_][*:0]const u8{
+        "hyprglaze", "--preview", "/tmp/p.png", "--effect", "fire",
+        "--theme", "Nord", "--preview-size", "480x270", "--preview-frames", "300",
+    };
+    const a = try parse(&argv);
+    try std.testing.expectEqualStrings("/tmp/p.png", a.preview_path.?);
+    try std.testing.expectEqualStrings("fire", a.effect_name.?);
+    try std.testing.expectEqualStrings("480x270", a.preview_size.?);
+    try std.testing.expectEqualStrings("300", a.preview_frames.?);
 }

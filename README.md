@@ -145,7 +145,14 @@ hyprglaze --dump -j                                      # effective config (JSO
 hyprglaze --list-effects -j                              # inventories for UIs
 hyprglaze --list-themes -j
 hyprglaze --check-shader shader.frag                     # wrap + glslangValidator
+hyprglaze --preview out.png --effect fire --theme "Rosé Pine"  # headless PNG
+hyprglaze --preview s.png --effect shadertoy --shader x.frag   # Shadertoy PNG
 ```
+
+`--preview` renders one effect (or Shadertoy shader) on a surfaceless GL
+context and writes a PNG plus a sidecar `<png>.json` with `stddev`/`blank`
+(a few effects render flat headlessly). `--preview-size WxH` and
+`--preview-frames N` tune it; the Noctalia plugin uses this for thumbnails.
 
 Every instance writes `$XDG_RUNTIME_DIR/hyprglaze/<output>.json` (pid, effect,
 theme, `reload_seq`, `ok`/`last_error`) for supervisors, removed on a clean
