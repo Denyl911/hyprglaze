@@ -63,6 +63,15 @@ pub const HyprEvents = struct {
     /// Set when monitors are added or removed.
     monitor_dirty: std.atomic.Value(bool) = .init(false),
 
+    /// The last `workspacev2` event: the workspace switched to, and the
+    /// monotonic time (ns) it arrived. Hyprland posts it as it starts the
+    /// switch, so it is when Hyprland's slide begins; the watcher's
+    /// snapshot of the new workspace comes up to a tick (16ms) later.
+    /// The time is stored before the id, and read between two reads of
+    /// the id, so a reader never pairs one switch's id with another's time.
+    ws_event_id: std.atomic.Value(i64) = .init(0),
+    ws_event_ns: std.atomic.Value(u64) = .init(0),
+
     /// Set when Hyprland reloaded its config. The config Lua state is
     /// recreated on reload, killing the watcher — the main loop reinstalls.
     config_dirty: std.atomic.Value(bool) = .init(false),
@@ -177,6 +186,15 @@ pub const HyprEvents = struct {
             .x = @bitCast(@as(u32, @truncate(packed_xy >> 32))),
             .y = @bitCast(@as(u32, @truncate(packed_xy))),
         };
+    }
+
+    /// When the switch to workspace `id` arrived (monotonic ns), if the
+    /// last `workspacev2` event was that switch.
+    pub fn workspaceEventNs(self: *const HyprEvents, id: i64) ?u64 {
+        const before = self.ws_event_id.load(.acquire);
+        const ns = self.ws_event_ns.load(.acquire);
+        if (self.ws_event_id.load(.acquire) != before or before != id or ns == 0) return null;
+        return ns;
     }
 
     pub fn snapshotGen(self: *const HyprEvents) u64 {
@@ -315,6 +333,15 @@ fn handleLine(self: *HyprEvents, line: []const u8) void {
             self.monitor_dirty.store(true, .release);
             return;
         }
+    }
+
+    if (std.mem.eql(u8, evt, "workspacev2")) {
+        // data: id,name
+        const comma = std.mem.indexOfScalar(u8, data, ',') orelse data.len;
+        const id = std.fmt.parseInt(i64, data[0..comma], 10) catch return;
+        self.ws_event_ns.store(iohelp.nowNs(), .release);
+        self.ws_event_id.store(id, .release);
+        return;
     }
 
     if (std.mem.eql(u8, evt, "configreloaded")) {
@@ -490,6 +517,8 @@ fn parseRecords(records_payload: []const u8, result: *hypr.VisibleWindows) void 
             const rel = std.fmt.parseInt(i8, rel_s, 10) catch 0;
             win.rel = std.math.clamp(rel, -1, 1);
         }
+        // Absent from an older watcher's records.
+        if (fields.next()) |pin_s| win.pinned = std.mem.eql(u8, pin_s, "1");
 
         result.windows[result.count] = win;
         result.count += 1;
@@ -662,6 +691,22 @@ test "handleLine foreign custom events are ignored" {
     try std.testing.expectEqual(@as(u64, 0), ev.snapshotGen());
 }
 
+test "handleLine workspacev2 records when the switch began, for that workspace only" {
+    var ev = testEvents();
+    try std.testing.expect(ev.workspaceEventNs(5) == null);
+    handleLine(&ev, "workspacev2>>5,coding");
+    const ns = ev.workspaceEventNs(5) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ns > 0);
+    try std.testing.expect(ev.workspaceEventNs(6) == null);
+    // A special workspace's negative id parses too, and replaces it.
+    handleLine(&ev, "workspacev2>>-98,special:scratch");
+    try std.testing.expect(ev.workspaceEventNs(5) == null);
+    try std.testing.expect(ev.workspaceEventNs(-98) != null);
+    // Not a dirty event.
+    const d = ev.takeDirty();
+    try std.testing.expect(!d.monitor and !d.config);
+}
+
 test "handleLine monitoraddedv2 only dirties monitor" {
     var ev = testEvents();
     handleLine(&ev, "monitoraddedv2>>0,DP-1,2560x1440@165");
@@ -765,6 +810,21 @@ test "handleLine hg:mgeo parses the header, origin and records" {
     // Wire coordinates stay global; rebasing happens in geometry.zig.
     try std.testing.expectEqual(@as(i32, 3172), snap.windows[0].x);
     try std.testing.expectEqualStrings("kitty", snap.windows[0].className());
+}
+
+test "handleLine hg:mgeo reads a record's pinned flag, and an older record without one" {
+    var ev = scopedEvents("DP-1");
+    handleLine(&ev, "custom>>hg:mgeo:DP-1\x1d3\x1d0\x1d0\x1d" ++
+        "0xa\x1f10\x1f20\x1f300\x1f200\x1ffirefox\x1fPicture-in-Picture\x1f0\x1f1\x1e" ++
+        "0xb\x1f10\x1f20\x1f300\x1f200\x1fkitty\x1ffish\x1f0\x1f0\x1e" ++
+        "0xc\x1f10\x1f20\x1f300\x1f200\x1fkitty\x1ffish\x1f1");
+    var snap: hypr.VisibleWindows = undefined;
+    ev.copySnapshot(&snap);
+    try std.testing.expectEqual(@as(u8, 3), snap.count);
+    try std.testing.expect(snap.windows[0].pinned);
+    try std.testing.expect(!snap.windows[1].pinned);
+    try std.testing.expect(!snap.windows[2].pinned);
+    try std.testing.expectEqual(@as(i8, 1), snap.windows[2].rel);
 }
 
 test "handleLine hg:mgeo for another monitor is ignored entirely" {

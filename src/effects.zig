@@ -38,6 +38,8 @@ const orbs = @import("effects/orbs.zig");
 const memphis = @import("effects/memphis.zig");
 const darkwave = @import("effects/darkwave.zig");
 const skein = @import("effects/skein.zig");
+const dither = @import("effects/dither.zig");
+const snow = @import("effects/snow.zig");
 
 /// Class and title of one mapped window (truncated copies), parallel to
 /// `FrameState.windows` by index.
@@ -79,6 +81,13 @@ pub const FrameState = struct {
     /// Absence from `windows` alone is ambiguous: a window on another
     /// workspace is also absent.
     closed_windows: []const u64 = &.{},
+    /// Hyprland's window outline in this surface's px: the border's width
+    /// (it lies outside the window rect), the radius of its outer corners
+    /// (0 = square), and how round they are (2 = a circle, higher is
+    /// squarer).
+    window_border: f32 = 0,
+    window_round: f32 = 0,
+    window_round_power: f32 = 2,
 };
 
 /// The active desktop effect. Method contract for every variant Context:
@@ -125,6 +134,8 @@ pub const Effect = union(enum) {
     memphis: memphis.Context,
     darkwave: darkwave.Context,
     skein: skein.Context,
+    dither: dither.Context,
+    snow: snow.Context,
 
     /// Config section an effect reads its params from. Defaults to the
     /// variant name; the exceptions: starfield and milkdrop intentionally
