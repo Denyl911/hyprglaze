@@ -60,3 +60,54 @@ jobs:
       - name: zig build (ReleaseSafe)
         # Matches the PKGBUILD optimize flag.
         run: zig build --release=safe
+
+  packaging:
+    name: packaging & systemd (x86_64)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install system packages
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git zig stb wayland mesa libglvnd libpulse systemd
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: latest
+      - name: Build and assert the installed layout
+        run: |
+          zig build --release=safe --prefix /tmp/hyprglaze-install
+          test -x /tmp/hyprglaze-install/bin/hyprglaze
+          test -f /tmp/hyprglaze-install/share/hyprglaze/shaders/voltaic.frag
+          test -f /tmp/hyprglaze-install/share/hyprglaze/sprites/buddy.png
+          test -f /tmp/hyprglaze-install/lib/systemd/user/hyprglaze.service
+          test -f /tmp/hyprglaze-install/lib/systemd/user/hyprglaze@.service
+      - name: Build the package and verify its contents
+        run: |
+          makepkg --printsrcinfo >/dev/null
+          makepkg -sf
+          pkg=$(ls hyprglaze-git-*.pkg.tar.zst | head -1)
+          pacman -Qlp "$pkg" | grep -q 'usr/bin/hyprglaze'
+          pacman -Qlp "$pkg" | grep -q 'usr/lib/systemd/user/hyprglaze@.service'
+          systemd-analyze verify pkg/usr/lib/systemd/user/hyprglaze@.service
+
+  aarch64:
+    name: build (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git libwayland-dev libglvnd-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libpulse-dev stb-dev
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: latest
+      - name: Build and assert the aarch64 layout
+        run: |
+          zig build --release=safe --prefix /tmp/hyprglaze-aarch64
+          test -x /tmp/hyprglaze-aarch64/bin/hyprglaze
+          test -f /tmp/hyprglaze-aarch64/share/hyprglaze/shaders/voltaic.frag
+          test -f /tmp/hyprglaze-aarch64/lib/systemd/user/hyprglaze@.service

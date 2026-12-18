@@ -21,7 +21,7 @@ uniform vec3 iPaletteFg;
 // iChunkBox[c] is the chunk's bounds padded by the glow's reach, so one
 // test skips all eight segments.
 uniform highp sampler2D iSegTex;
-uniform vec4 iChunkBox[256];
+uniform vec4 iChunkBox[512];
 uniform int iChunkCount;
 uniform float iPx;         // pixel scale against a 1440-line screen
 uniform float iBeat;
@@ -127,7 +127,7 @@ void main() {
 
     vec3 light = vec3(0.0);  // glow, sheath, core
     vec2 ember = vec2(0.0);  // afterglow: glow, channel (tinted violet below)
-    for (int c = 0; c < iChunkCount && c < 256; c++) {
+    for (int c = 0; c < iChunkCount && c < 512; c++) {
         vec4 box = iChunkBox[c];
         if (fc.x < box.x || fc.x > box.z || fc.y < box.y || fc.y > box.w) continue;
 

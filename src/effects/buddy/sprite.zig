@@ -79,6 +79,8 @@ pub const Sheet = struct {
     path_len: usize = 0,
     tex: ?texture_mod.Texture = null,
     tried: bool = false,
+    frames: u32 = 0,
+    fail_frame: u32 = 0,
     u: Uniforms(.{ .sprite = "iSprite" }) = .{},
 
     /// Copies `path`: config strings die with their config on a reload.
@@ -90,11 +92,17 @@ pub const Sheet = struct {
     }
 
     fn texture(self: *Sheet) ?*texture_mod.Texture {
-        if (!self.tried) {
+        if (self.tex) |*t| return t;
+        // A missing sprite is transient (the file can appear while the
+        // buddy runs); retry every 30 frames instead of going red forever
+        // or hitting the disk 60x/s.
+        self.frames += 1;
+        if (!self.tried or self.frames - self.fail_frame >= 30) {
             self.tried = true;
+            self.fail_frame = self.frames;
             const path = self.path_buf[0..self.path_len];
             self.tex = texture_mod.Texture.loadFromFile(path) catch |err| blk: {
-                log.warn("sprite load failed: {s} ({}) - buddy renders without a texture", .{ path, err });
+                log.warn("sprite load failed: {s} ({}) - buddy renders without a texture (retrying)", .{ path, err });
                 break :blk null;
             };
         }

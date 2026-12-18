@@ -377,13 +377,17 @@ pub const Renderer = struct {
             // A transient failure (an FBO allocation losing a race with
             // something else on the GPU) would otherwise strand the effect at
             // the old size for the life of the process, since nothing
-            // re-raises the flag. Retry on the next frames, bounded so a
-            // permanent failure does not spin.
+            // re-raises the flag. Retry on the next frames, logging once
+            // when the budget is spent; after that the flags stay set so the
+            // next frame retries. The caller must not treat the resize as
+            // done while this returns false.
             if (self.resize_retries < 3) {
                 self.resize_retries += 1;
                 return false;
             }
-            log.err("effect stuck at the old size after {d} attempts", .{self.resize_retries});
+            if (self.resize_retries == 3) log.err("effect still stuck at the old size after {d} attempts", .{self.resize_retries});
+            self.resize_retries += 1;
+            return false;
         }
         self.resize_retries = 0;
         wl.resize_pending = false;

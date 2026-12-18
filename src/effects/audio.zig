@@ -57,6 +57,13 @@ pub const AudioCapture = struct {
     ready: std.atomic.Value(u8) = std.atomic.Value(u8).init(1),
     write_slot: u8 = 0, // owned by the capture thread
     read_slot: u8 = 2, // owned by the render thread
+    /// Serializes the short copy/publish critical sections. The atomics
+    /// alone do not prevent the writer from reclaiming the slot the reader
+    /// is copying: `ready` equals that slot after a take, so the writer's
+    /// swap can hand it back as the next write slot. A tiny spin state
+    /// (free/writing/reading) makes the slots genuinely exclusive; the cost
+    /// is one uncontended store per frame.
+    state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
 
     source: [256]u8 = undefined,
     source_len: u16 = 0,
@@ -94,6 +101,8 @@ pub const AudioCapture = struct {
     }
 
     pub fn getWaveform(self: *AudioCapture) [256]f32 {
+        self.lockReader();
+        defer self.unlock();
         // Take the ready slot only when it holds unread data; hand back the
         // slot we were reading. Otherwise keep re-reading our own slot, which
         // the writer can never claim.
@@ -102,6 +111,20 @@ pub const AudioCapture = struct {
             self.read_slot = taken & ~fresh_bit;
         }
         return self.waveform[self.read_slot];
+    }
+
+    fn lockWriter(self: *AudioCapture) void {
+        while (self.state.load(.acquire) != 0) std.Thread.yield() catch {};
+        self.state.store(1, .release);
+    }
+
+    fn lockReader(self: *AudioCapture) void {
+        while (self.state.load(.acquire) != 0) std.Thread.yield() catch {};
+        self.state.store(2, .release);
+    }
+
+    fn unlock(self: *AudioCapture) void {
+        self.state.store(0, .release);
     }
 
     fn getSourceZ(self: *AudioCapture) ?[*:0]const u8 {
@@ -152,6 +175,10 @@ pub const AudioCapture = struct {
 
                 // Downsample to 128 samples per channel, averaging each step
                 const wi = self.write_slot;
+                // Hold the state across the fill and publish so the render
+                // thread cannot be copying this slot while it is overwritten.
+                self.lockWriter();
+                defer self.unlock();
                 for (0..samples_per_channel) |i| {
                     var left: f32 = 0;
                     var right: f32 = 0;

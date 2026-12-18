@@ -1,5 +1,7 @@
 # Maintainer: Shaun Lastra <shaun@revolvetrading.com>
 pkgname=hyprglaze-git
+# pkgver() below supplies the real rN.short version; r1 keeps makepkg
+# --printsrcinfo happy without a static release number.
 pkgver=r1
 pkgrel=1
 pkgdesc="Wayland shader wallpaper daemon for Hyprland with window-aware effects and AI desktop buddy"

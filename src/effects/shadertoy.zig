@@ -74,6 +74,8 @@ pub const Context = struct {
     channel_loaded: [n_channels]bool = .{ false, false, false, false },
     /// Whether loading failed (so we don't retry every frame).
     channel_failed: [n_channels]bool = .{ false, false, false, false },
+    /// Frame of the last failure per channel; retry after 30 frames.
+    channel_failed_at: [n_channels]i32 = @splat(0),
 
     u: Uniforms(.{
         .frame = "iFrame",
@@ -125,20 +127,25 @@ pub const Context = struct {
         if (self.blank_tex == 0) self.blank_tex = makeBlankTexture();
 
         // Lazy-load configured channels the first time we upload, while the
-        // GL context is current.
+        // GL context is current. A missing file is common (the user is
+        // still generating it, or a symlink is not there yet), so a
+        // failure does not stick: retry every 30 frames until it appears.
         for (0..n_channels) |i| {
             if (self.audio != null and i == 0) continue;
-            if (self.channel_loaded[i] or self.channel_failed[i]) continue;
+            if (self.channel_loaded[i]) continue;
             if (self.channel_paths[i].len == 0) {
                 self.channel_loaded[i] = true;
                 continue;
             }
-            self.channel_loaded[i] = true;
+            if (self.channel_failed[i] and self.frame - self.channel_failed_at[i] < 30) continue;
             const t = texture_mod.Texture.loadFromFile(self.channel_paths[i]) catch |err| {
-                log.warn("shadertoy channel {d} failed to load '{s}': {}", .{ i, self.channel_paths[i], err });
+                log.warn("shadertoy channel {d} failed to load '{s}': {} (retrying)", .{ i, self.channel_paths[i], err });
                 self.channel_failed[i] = true;
+                self.channel_failed_at[i] = self.frame;
                 continue;
             };
+            self.channel_loaded[i] = true;
+            self.channel_failed[i] = false;
             self.channel_tex[i] = t;
         }
 

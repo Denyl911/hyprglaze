@@ -946,23 +946,48 @@ fn runShaderCheck(allocator: std.mem.Allocator, path: []const u8) !void {
     };
     defer allocator.free(wrapped);
 
-    var tmp_buf: [96]u8 = undefined;
-    const tmp = std.fmt.bufPrint(&tmp_buf, "/tmp/hyprglaze-check-{d}.frag", .{std.os.linux.getpid()}) catch {
-        log.err("cannot build a temp path for shader validation", .{});
-        return error.NoSpaceLeft;
-    };
-    iohelp.writeFile(tmp, wrapped) catch |err| {
-        log.err("cannot write '{s}': {}", .{ tmp, err });
-        return err;
-    };
-    defer iohelp.deleteFile(tmp) catch {};
-
     // `std.process.run` needs an Io that can spawn; the global single-threaded
     // instance cannot (it returns error.OutOfMemory), so use a real Threaded.
     var threaded: std.Io.Threaded = .init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
-    const result = std.process.run(std.heap.smp_allocator, threaded.io(), .{
-        .argv = &.{ "glslangValidator", "-S", "frag", tmp },
+    const i = threaded.io();
+
+    // Private, 0600, O_EXCL file: a predictable /tmp path plus a
+    // symlink left by another local user would otherwise let the check
+    // overwrite a file the victim owns. Retry with a counter if the name
+    // is taken, and never follow a pre-existing symlink.
+    var tmp_path: [128]u8 = undefined;
+    var tmp_file: ?std.Io.File = null;
+    var tmp_len: usize = 0;
+    defer {
+        if (tmp_file) |f| {
+            f.close(i);
+            iohelp.deleteFile(tmp_path[0..tmp_len]) catch {};
+        }
+    }
+    var created = false;
+    for (0..100) |tries| {
+        const p = std.fmt.bufPrint(&tmp_path, "/tmp/hyprglaze-check-{d}-{d}.frag", .{ std.os.linux.getpid(), tries }) catch {
+            log.err("cannot build a temp path for shader validation", .{});
+            return error.NoSpaceLeft;
+        };
+        const file = std.Io.Dir.cwd().createFile(i, p, .{
+            .exclusive = true,
+            .permissions = @enumFromInt(0o600),
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        tmp_file = file;
+        tmp_len = p.len;
+        try tmp_file.?.writeStreamingAll(i, wrapped);
+        created = true;
+        break;
+    }
+    if (!created) return error.NoSpaceLeft;
+
+    const result = std.process.run(std.heap.smp_allocator, i, .{
+        .argv = &.{ "glslangValidator", "-S", "frag", tmp_path[0..tmp_len] },
     }) catch |err| switch (err) {
         error.FileNotFound => {
             log.info("shader '{s}' wrapped OK (glslangValidator not installed — GLSL pass skipped)", .{path});

@@ -22,7 +22,7 @@ const max_arcs = 12;
 // carries a padded bounding box, so the shader rejects a whole chunk with
 // one test and only walks the segments near the pixel.
 const seg_per_chunk = 8;
-const max_chunks = 256;
+const max_chunks = 512;
 const tex_w = seg_per_chunk * 2;
 const row_floats = tex_w * 4;
 

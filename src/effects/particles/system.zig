@@ -154,7 +154,15 @@ pub const ParticleSystem = struct {
         colliders: []const Collider,
     ) void {
         if (dt <= 0) return;
-        const n: u32 = @max(self.params.substeps, 1);
+        // Fixed 8 substeps is fine at 60Hz, but a long frame plus a fast
+        // ball moves more than a thin window per substep and can tunnel
+        // through it. Split the frame enough that the fastest allowed
+        // displacement stays under 8px (a 10px window plus the ball's
+        // radius), capped so a huge dt can't explode the step count. Only
+        // long frames (>1/60s) pay for this; 60Hz stays at the fixed 8.
+        const long_frame: u32 = if (dt > (1.0 / 60.0)) 1 else 0;
+        const wanted: u32 = @intFromFloat(@ceil(@max(dt, 0.0001) * self.params.max_speed / 8.0));
+        const n: u32 = @min(@max(self.params.substeps, wanted * long_frame), 64);
         const h = dt / @as(f32, @floatFromInt(n));
         const ncol = @min(colliders.len, max_colliders);
 
@@ -192,7 +200,7 @@ pub const ParticleSystem = struct {
             for (self.balls[0..self.count], 0..) |*b, i| {
                 b.v = .{ (b.x[0] - prev[i][0]) / h, (b.x[1] - prev[i][1]) / h };
             }
-            self.velocityPass(h);
+            self.velocityPass(h, colliders);
 
             for (self.balls[0..self.count]) |*b| {
                 const sp = @sqrt(b.v[0] * b.v[0] + b.v[1] * b.v[1]);
@@ -357,7 +365,7 @@ pub const ParticleSystem = struct {
 
     /// Restitution and friction on this substep's contacts, relative to
     /// whatever the ball touched. Also where ball-ball impacts pop.
-    fn velocityPass(self: *ParticleSystem, h: f32) void {
+    fn velocityPass(self: *ParticleSystem, h: f32, colliders: []const Collider) void {
         _ = h;
         const p = self.params;
         for (self.contacts[0..self.contact_count]) |ct| {
@@ -371,7 +379,7 @@ pub const ParticleSystem = struct {
                 const pre_b = self.v_pre[bi];
                 const vn_pre = (pre[0] - pre_b[0]) * n[0] + (pre[1] - pre_b[1]) * n[1];
                 if (ct.fresh and -vn_pre > p.pop_speed) {
-                    self.pop(if (a.r <= b.r) ct.a else bi, -vn_pre);
+                    self.pop(if (a.r <= b.r) ct.a else bi, -vn_pre, colliders);
                     continue;
                 }
                 const target: f32 = if (ct.fresh and -vn_pre > p.rest_speed) -p.restitution * vn_pre else 0;
@@ -415,7 +423,7 @@ pub const ParticleSystem = struct {
 
     /// Burst ball `i`: a ring where it was, a blast on its neighbours, and
     /// the ball reborn at a screen edge clear of windows.
-    fn pop(self: *ParticleSystem, i: u16, impact: f32) void {
+    fn pop(self: *ParticleSystem, i: u16, impact: f32, colliders: []const Collider) void {
         const b = &self.balls[i];
         self.pops[self.next_pop] = .{ .x = b.x, .r = b.r, .color = b.color, .age = 0 };
         self.next_pop = (self.next_pop + 1) % max_pops;
@@ -439,12 +447,41 @@ pub const ParticleSystem = struct {
         b.inv_mass = 1.0 / (b.r * b.r);
         b.color = rand.float(f32);
         b.v = .{ 0, 0 };
-        switch (rand.intRangeAtMost(u8, 0, 3)) {
-            0 => b.x = .{ b.r, rand.float(f32) * self.height },
-            1 => b.x = .{ self.width - b.r, rand.float(f32) * self.height },
-            2 => b.x = .{ rand.float(f32) * self.width, b.r },
-            else => b.x = .{ rand.float(f32) * self.width, self.height - b.r },
+        // Rebirth on a screen edge, but never inside a window: a burst can
+        // happen anywhere, including under one, and a spawn inside would
+        // spend frames popping out before the player sees it.
+        var placed = false;
+        var attempt: u32 = 0;
+        while (attempt < 64) : (attempt += 1) {
+            const edge = rand.intRangeAtMost(u8, 0, 3);
+            const p = switch (edge) {
+                0 => .{ b.r, rand.float(f32) * self.height },
+                1 => .{ self.width - b.r, rand.float(f32) * self.height },
+                2 => .{ rand.float(f32) * self.width, b.r },
+                else => .{ rand.float(f32) * self.width, self.height - b.r },
+            };
+            if (clearSpawn(p, b.r, colliders)) {
+                b.x = p;
+                placed = true;
+                break;
+            }
         }
+        if (!placed) b.x = .{ b.r, b.r };
+    }
+
+    /// True when the circle at `x` overlaps either end of any collider.
+    fn clearSpawn(x: [2]f32, r: f32, cols: []const Collider) bool {
+        const ncol = @min(cols.len, max_colliders);
+        for (cols[0..ncol]) |col| {
+            for ([_]Rect{ col.from, col.to }) |rect| {
+                if (x[0] + r > rect.x and x[0] - r < rect.x + rect.w and
+                    x[1] + r > rect.y and x[1] - r < rect.y + rect.h)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 };
 
@@ -482,6 +519,17 @@ test "a fast ball bounces off a window instead of tunnelling through it" {
     const cols = [_]Collider{.{ .from = win, .to = win, .moving = false }};
     // 200px to the window at 3000px/s: hit within 4 frames, then away.
     for (0..8) |_| sys.step(1.0 / 60.0, null, far_cursor, &cols);
+    try std.testing.expect(sys.balls[0].x[0] < 300);
+    try std.testing.expect(sys.balls[0].v[0] < 0);
+}
+
+test "a fast ball does not tunnel a 10px window in a long frame" {
+    var sys = oneBall(.{ 270, 500 }, .{ 4000, 0 });
+    const win = Rect{ .x = 300, .y = 300, .w = 10, .h = 400 };
+    const cols = [_]Collider{.{ .from = win, .to = win, .moving = false }};
+    // 200px in 50ms. Eight substeps move 25px each and jump the 10px
+    // window; the dynamic substeps must catch it.
+    sys.step(0.05, null, far_cursor, &cols);
     try std.testing.expect(sys.balls[0].x[0] < 300);
     try std.testing.expect(sys.balls[0].v[0] < 0);
 }

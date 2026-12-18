@@ -508,9 +508,75 @@ pub const Flock = struct {
         self.starts[0] = 0;
     }
 
+    /// Consider one bird already in the spatial grid. Skips duplicates and
+    /// keeps the seven nearest; shared by the 8-cell fast path and the
+    /// full-grid fallback below.
+    fn considerPoint(
+        self: *Flock,
+        i: usize,
+        p: [3]f32,
+        idx: u16,
+        best_d: *[k_nbr]f32,
+        best_i: *[k_nbr]u16,
+        found: *u8,
+    ) void {
+        var already = false;
+        const n = found.*;
+        var k: usize = 0;
+        while (k < n) : (k += 1) {
+            if (best_i[k] == idx) {
+                already = true;
+                break;
+            }
+        }
+        if (already) return;
+
+        const key = self.cellKey(p);
+        const bucket = cellHash(key);
+        for (self.order[self.starts[bucket]..self.starts[bucket + 1]]) |*o| {
+            if (o.key != key or o.idx != idx) continue;
+            const ex = o.p[0] - self.birds[i].p[0];
+            const ey = o.p[1] - self.birds[i].p[1];
+            const ez = o.p[2] - self.birds[i].p[2];
+            const d = ex * ex + ey * ey + ez * ez;
+            if (d >= best_d[k_nbr - 1]) return;
+            var slot: usize = k_nbr - 1;
+            while (slot > 0 and best_d[slot - 1] > d) : (slot -= 1) {
+                best_d[slot] = best_d[slot - 1];
+                best_i[slot] = best_i[slot - 1];
+            }
+            best_d[slot] = d;
+            best_i[slot] = idx;
+            if (found.* < k_nbr) found.* += 1;
+            return;
+        }
+    }
+
+    /// Consider every bird in one cell of the neighbor grid.
+    fn considerCell(
+        self: *Flock,
+        i: usize,
+        qx: i32,
+        qy: i32,
+        qz: i32,
+        best_d: *[k_nbr]f32,
+        best_i: *[k_nbr]u16,
+        found: *u8,
+    ) void {
+        if (qx < 0 or qy < 0 or qz < 0 or qx > 2047 or qy > 2047 or qz > 1023) return;
+        const key = @as(u32, @intCast(qx)) | (@as(u32, @intCast(qy)) << 11) | (@as(u32, @intCast(qz)) << 22);
+        const bucket = cellHash(key);
+        for (self.order[self.starts[bucket]..self.starts[bucket + 1]]) |*o| {
+            if (o.key != key or o.idx == i) continue;
+            self.considerPoint(i, o.p, o.idx, best_d, best_i, found);
+        }
+    }
+
     /// The (up to) seven nearest birds to bird `i`, looking in its own cell
     /// and the seven that share the corner it is nearest: a block of eight
-    /// that reaches at least half a cell from the bird every way.
+    /// that reaches at least half a cell from the bird every way. If that
+    /// is not enough (birds more than half a cell away can still be the
+    /// nearest), it scans the full 3x3x3 block and then the whole grid.
     fn findNeighbors(self: *Flock, i: usize) void {
         // Hot: thousands of birds a step. The indices here are the flock's
         // own and the floats are clamped before they are cast.
@@ -536,25 +602,29 @@ pub const Flock = struct {
             const qx = cx + (if (corner & 1 != 0) sx else 0);
             const qy = cy + (if (corner & 2 != 0) sy else 0);
             const qz = cz + (if (corner & 4 != 0) sz else 0);
-            if (qx < 0 or qy < 0 or qz < 0 or qx > 2047 or qy > 2047 or qz > 1023) continue;
-            const key = @as(u32, @intCast(qx)) | (@as(u32, @intCast(qy)) << 11) | (@as(u32, @intCast(qz)) << 22);
-            const bucket = cellHash(key);
-            for (self.order[self.starts[bucket]..self.starts[bucket + 1]]) |*o| {
-                // Two cells can share a bucket; take each once.
-                if (o.key != key or o.idx == i) continue;
-                const ex = o.p[0] - b.p[0];
-                const ey = o.p[1] - b.p[1];
-                const ez = o.p[2] - b.p[2];
-                const d = ex * ex + ey * ey + ez * ez;
-                if (d >= best_d[k_nbr - 1]) continue;
-                var slot: usize = k_nbr - 1;
-                while (slot > 0 and best_d[slot - 1] > d) : (slot -= 1) {
-                    best_d[slot] = best_d[slot - 1];
-                    best_i[slot] = best_i[slot - 1];
+            self.considerCell(i, qx, qy, qz, &best_d, &best_i, &found);
+        }
+
+        // The 8-cell block only reaches the nearest quadrant. If the bird
+        // found no neighbor there, scan 3x3x3 before falling back to the
+        // full grid: a sparse flock can have its nearest birds in the
+        // other cells. Packed flocks keep the cheap 8-cell path.
+        if (found == 0) {
+            var dz: i32 = -1;
+            while (dz <= 1) : (dz += 1) {
+                var dy: i32 = -1;
+                while (dy <= 1) : (dy += 1) {
+                    var dx: i32 = -1;
+                    while (dx <= 1) : (dx += 1) {
+                        self.considerCell(i, cx + dx, cy + dy, cz + dz, &best_d, &best_i, &found);
+                    }
                 }
-                best_d[slot] = d;
-                best_i[slot] = o.idx;
-                if (found < k_nbr) found += 1;
+            }
+        }
+        if (found == 0 and b.state == .flying) {
+            for (self.birds, 0..) |*o, j| {
+                if (j == i) continue;
+                self.considerPoint(i, o.p, @intCast(j), &best_d, &best_i, &found);
             }
         }
         b.nbr = best_i;
@@ -1128,6 +1198,22 @@ test "the grid finds the same nearest neighbors as a full search" {
         checked += want;
     }
     try testing.expect(checked >= 8);
+}
+
+test "the neighbor grid reaches birds two cells away" {
+    var flock = try testFlock(8);
+    defer flock.deinit();
+    // Eight birds in a line, two cells apart: the 8-cell fast path only
+    // looks in the bird's own quadrant, so this used to leave them with
+    // zero neighbors. The 3x3x3/full-grid fallbacks must find all seven.
+    for (flock.birds, 0..) |*b, k| {
+        b.p = .{ @as(f32, @floatFromInt(k)) * flock.cell * 2.0 + flock.cell, 720, 150 };
+    }
+    flock.buildGrid();
+    for (0..8) |k| {
+        flock.findNeighbors(k);
+        try testing.expectEqual(@as(u8, 7), flock.birds[k].nbr_n);
+    }
 }
 
 test "the flock holds together and keeps off the windows" {

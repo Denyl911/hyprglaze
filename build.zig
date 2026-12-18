@@ -15,10 +15,9 @@ pub fn build(b: *std.Build) void {
 
     // Force LLVM backend + LLD even in Debug. The self-hosted x86_64
     // linker can't handle the 64-bit PC-relative relocations in the
-    // `.sframe` section of `crt1.o` from gcc 15+ (R_X86_64_PC64). Still true
-    // of the official Zig 0.16.0 build (CI, Oct 2026), even though Arch's
-    // packaged 0.16.0 happens to link it. Routing every optimize mode
-    // through LLVM matches the working ReleaseSafe path.
+    // `.sframe` section of `crt1.o` from gcc 15+ (R_X86_64_PC64). The
+    // project requires Zig 0.17 (see build.zig.zon); routing every
+    // optimize mode through LLVM matches the working ReleaseSafe path.
     const llvm_backend = true;
 
     // --- C headers ---
@@ -150,6 +149,10 @@ pub fn build(b: *std.Build) void {
     // watcher.zig calls libc (inotify, getenv) via std.c.
     tests.root_module.link_libc = true;
     const test_step = b.step("test", "Run unit tests");
+    // Compile the real executables too: a test that never imports main.zig
+    // or ipc_test.zig would stay green if either stopped compiling.
+    test_step.dependOn(&exe.step);
+    test_step.dependOn(&ipc_test.step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }
 
