@@ -96,7 +96,9 @@ jobs:
           pacman -Qlp "$pkg" | grep -q 'usr/bin/hyprglaze'
           pacman -Qlp "$pkg" | grep -q 'usr/lib/systemd/user/hyprglaze@.service'
           pacman -U --noconfirm --needed "$pkg"
-          systemd-analyze verify hyprglaze@.service hyprglaze.service
+          systemd-analyze verify \
+            /usr/lib/systemd/user/hyprglaze@.service \
+            /usr/lib/systemd/user/hyprglaze.service
 
   aarch64:
     name: build (aarch64)
