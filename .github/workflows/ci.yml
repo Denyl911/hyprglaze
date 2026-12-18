@@ -69,7 +69,7 @@ jobs:
       - name: Install system packages
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel git zig stb wayland mesa libglvnd libpulse systemd
+            base-devel git zig stb wayland mesa libglvnd libpulse systemd hyprland
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
@@ -84,12 +84,19 @@ jobs:
           test -f /tmp/hyprglaze-install/lib/systemd/user/hyprglaze@.service
       - name: Build the package and verify its contents
         run: |
+          # Build from this checkout, not from upstream, so the package
+          # job also covers these changes.
+          rm -rf /tmp/hyprglaze
+          git clone . /tmp/hyprglaze
+          cd /tmp/hyprglaze
+          sed -i 's#git+https://github.com/slastra/hyprglaze.git#git+file:///tmp/hyprglaze#' PKGBUILD
           makepkg --printsrcinfo >/dev/null
-          makepkg -sf
+          makepkg -sf --nodeps
           pkg=$(ls hyprglaze-git-*.pkg.tar.zst | head -1)
           pacman -Qlp "$pkg" | grep -q 'usr/bin/hyprglaze'
           pacman -Qlp "$pkg" | grep -q 'usr/lib/systemd/user/hyprglaze@.service'
-          systemd-analyze verify pkg/usr/lib/systemd/user/hyprglaze@.service
+          pacman -U --noconfirm --needed "$pkg"
+          systemd-analyze verify hyprglaze@.service hyprglaze.service
 
   aarch64:
     name: build (aarch64)
