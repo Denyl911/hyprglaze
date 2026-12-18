@@ -55,7 +55,12 @@ pub const usage_text =
     \\  --set KEY=VALUE    Write KEY (dotted path, e.g. effect, shadertoy.audio)
     \\                     into the config and exit. Repeatable; one atomic write.
     \\                     Values are TOML literals: --set 'theme="Nord"'.
-    \\                     With --output NAME, KEY goes under [outputs."NAME"].
+    \\                     Type-checked against the existing key; dotted keys
+    \\                     in the file must be rewritten as sections first.
+    \\                     With --output NAME, KEY goes under [outputs."NAME"],
+    \\                     or [output."NAME"] for the legacy table.
+    \\                     Cannot be combined with --effect/--theme/--shader:
+    \\                     those are applied from the config at startup.
     \\  --force            --set: skip effect/theme existence checks
     \\  --dump             Print the effective config as JSON and exit
     \\                     (with --output NAME: that output's resolved view)
@@ -188,6 +193,32 @@ pub fn parse(argv: []const [*:0]const u8) !CliArgs {
     return out;
 }
 
+/// Number of mutually exclusive verbs on the command line.
+pub fn activeVerbCount(cli: CliArgs) usize {
+    var n: usize = 0;
+    if (cli.set_count > 0) n += 1;
+    if (cli.set_theme != null) n += 1;
+    if (cli.preview_path != null) n += 1;
+    if (cli.check_shader != null) n += 1;
+    if (cli.list_themes) n += 1;
+    if (cli.list_effects) n += 1;
+    if (cli.dump) n += 1;
+    return n;
+}
+
+/// True when `--set`/`--set-theme` is combined with a startup override
+/// (`--effect/--theme/--shader`). Those overrides would be applied once at
+/// startup and then dropped by the hot reload after the atomic write, so the
+/// daemon would not match what the user just asked for.
+pub fn cliSetConflict(cli: CliArgs) bool {
+    if (cli.set_count == 0 and cli.set_theme == null) return false;
+    if (cli.set_count == 0) {
+        // --set-theme alone is its verb; a startup override alongside it is a conflict.
+        return cli.effect_name != null or cli.theme_name != null or cli.shader_path != null;
+    }
+    return cli.effect_name != null or cli.theme_name != null or cli.shader_path != null or cli.set_theme != null;
+}
+
 test "parse reads --key value, --key=value and flags without copying" {
     const argv = [_][*:0]const u8{ "hyprglaze", "--effect", "fire", "--output=DP-1", "--fps" };
     const a = try parse(&argv);
@@ -214,6 +245,33 @@ test "parse collects repeated --set and machine-readable flags" {
     try std.testing.expect(a.dump);
     try std.testing.expect(a.json);
     try std.testing.expect(!a.list_effects);
+}
+
+test "activeVerbCount and cliSetConflict reject ambiguous invocations" {
+    try std.testing.expectEqual(@as(usize, 0), activeVerbCount(.{}));
+    try std.testing.expectEqual(@as(usize, 1), activeVerbCount(.{ .dump = true }));
+    try std.testing.expectEqual(@as(usize, 2), activeVerbCount(.{ .dump = true, .list_effects = true }));
+
+    // --set alone (even with --output) is fine.
+    var set_only = CliArgs{ .set_count = 1 };
+    set_only.set[0] = "effect=\"fire\"";
+    try std.testing.expect(!cliSetConflict(set_only));
+    // --set with a startup override is a conflict: it would be dropped on reload.
+    var with_effect = CliArgs{ .effect_name = "fire", .set_count = 1 };
+    with_effect.set[0] = "effect=\"fire\"";
+    try std.testing.expect(cliSetConflict(with_effect));
+    var with_theme = CliArgs{ .theme_name = "Nord", .set_count = 1 };
+    with_theme.set[0] = "effect=\"fire\"";
+    try std.testing.expect(cliSetConflict(with_theme));
+    var with_shader = CliArgs{ .shader_path = "/tmp/a.frag", .set_count = 1 };
+    with_shader.set[0] = "effect=\"fire\"";
+    try std.testing.expect(cliSetConflict(with_shader));
+    try std.testing.expect(cliSetConflict(.{ .set_count = 1, .set_theme = "Nord" }));
+
+    // --set-theme alone is the verb, not a conflict.
+    try std.testing.expect(!cliSetConflict(.{ .set_theme = "Nord" }));
+    // --set with no overrides is the normal case.
+    try std.testing.expect(!cliSetConflict(.{ .set_count = 1 }));
 }
 
 test "parse collects preview verbs" {

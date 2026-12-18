@@ -419,11 +419,29 @@ audio = false
 ```
 
 Tools and panels should not rewrite the file by hand. `--set` performs one
-atomic, comment-preserving edit and a running daemon reloads it; `--dump -j`
-prints the effective configuration (schema v1, overrides resolved):
+atomic, comment-preserving edit (including a symlink: the target is updated,
+the link is kept, and the target mode is preserved) and a running daemon
+reloads it; `--dump -j` prints the effective configuration (schema v1,
+overrides resolved):
 
 ```sh
 hyprglaze --set 'effect="fire"' --set 'theme="Nord"'
 hyprglaze --output DP-1 --set 'shadertoy.channel0="~/.local/share/x.png"'
 hyprglaze --dump -j
 ```
+
+`--set` keeps the existing TOML type: setting `output_wait = 60` to a string is
+refused instead of being silently ignored by the daemon's reader. Type changes
+are checked for nested keys too (`particles.count` may stay an integer; making
+it a string is an error). Dotted keys in the file (`a.b = 1`) and quoted inline
+tables (`"outputs" = { ... }`) are refused because they cannot be edited safely
+as lines; rewrite them as sections first. With `--output NAME`, the target is
+`[outputs.NAME]` when that section exists, otherwise the legacy
+`[output.NAME]` table; `--dump -j` resolves the same way.
+
+`--set-theme` also validates the name against the theme list and refuses
+embedded newlines/control characters (which could otherwise inject TOML keys).
+Do not combine `--set`/`--set-theme` with `--effect/--theme/--shader`; those
+startup overrides are re-applied on hot reload and would silently override the
+keys you just wrote, so the command rejects that combination. Use `--set` for
+runtime changes, or restart without the overrides.

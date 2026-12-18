@@ -47,6 +47,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     const cli = try cli_mod.parse(init.args.vector);
 
+    if (cli_mod.activeVerbCount(cli) > 1) {
+        log.err("one verb at a time; --set/--set-theme/--preview/--check-shader/--dump/--list-* are exclusive", .{});
+        std.process.exit(1);
+    }
+    if (cli_mod.cliSetConflict(cli)) {
+        log.err("--set/--set-theme cannot be combined with --effect/--theme/--shader; the reload re-applies those startup overrides and would override the keys you just wrote", .{});
+        std.process.exit(1);
+    }
+
     if (cli.list_themes) {
         try palette_mod.listThemes(allocator, cli.json);
         return;
@@ -77,6 +86,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const path = try resolveWritableConfigPath(allocator, &cli);
         defer allocator.free(path);
         if (cli.set_theme) |name| {
+            if (!try palette_mod.hasTheme(allocator, name)) {
+                log.err("unknown theme: '{s}'. Run --list-themes to see available schemes", .{name});
+                std.process.exit(1);
+            }
             try config_mod.setTheme(allocator, path, name);
             log.info("theme set to '{s}' in {s}", .{ name, path });
             return;
@@ -487,7 +500,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 pending_reload_since = null;
                 log.info("config changed, reloading", .{});
                 var reload_ok = true;
-                reloadConfig(allocator, &cfg, &r, &trans, mon.outputName()) catch |err| {
+                reloadConfig(allocator, &cfg, &r, &trans, &cli, mon.outputName()) catch |err| {
                     reload_ok = false;
                     log.warn("reload failed: {}", .{err});
                     writeStatus(allocator, status_path, &cfg, mon.outputName(), reload_seq, false, @errorName(err));
@@ -1073,14 +1086,22 @@ fn applySetArgs(allocator: std.mem.Allocator, path: []const u8, cli: *const cli_
             log.err("--set needs KEY=VALUE, got '{s}'", .{raw});
             return error.InvalidArgs;
         }
-        try validateSetKey(allocator, key, value, cli.force);
+        validateSetKey(allocator, key, value, cli.force) catch |err| switch (err) {
+            error.ThemeNotFound, error.UnknownEffect => std.process.exit(1),
+            else => return err,
+        };
         sets[n] = .{ .key = key, .value = value };
         n += 1;
     }
     config_mod.setValues(allocator, path, sets[0..n], .{ .output = cli.output }) catch |err| switch (err) {
+        error.InvalidArgs, error.BadKeyPath => std.process.exit(1),
         error.UnsupportedToml => {
             log.err("config file has a construct --set cannot edit safely; see the warning above", .{});
-            return err;
+            std.process.exit(1);
+        },
+        error.TypeMismatch => {
+            log.err("--set refused: the value type does not match the existing key; keep the same TOML type", .{});
+            std.process.exit(1);
         },
         else => return err,
     };
@@ -1146,6 +1167,23 @@ fn loadConfig(allocator: std.mem.Allocator, cli: *const cli_mod.CliArgs) !config
 fn applyCliOverrides(allocator: std.mem.Allocator, loaded: config_mod.Config, cli: *const cli_mod.CliArgs) !config_mod.Config {
     var cfg = loaded;
     errdefer config_mod.deinit(&cfg, allocator);
+    try applyCliEffectShaderTheme(allocator, &cfg, cli);
+    if (cli.output) |o| {
+        const v = try allocator.dupe(u8, o);
+        if (cfg.output) |old| allocator.free(old);
+        cfg.output = v;
+        // Pinning from the command line changes the wait default too.
+        if (!cfg.output_wait_set) cfg.output_wait = config_mod.defaultOutputWait(cfg.output);
+    }
+    config_mod.applyOutputOverride(&cfg, allocator, cfg.output);
+    return cfg;
+}
+
+/// Apply only the startup visual overrides. `reloadConfig` calls this after
+/// re-reading the file so `--effect/--theme/--shader` are not silently
+/// dropped by the first hot reload; `output` is handled separately because
+/// the daemon may have moved to another output.
+fn applyCliEffectShaderTheme(allocator: std.mem.Allocator, cfg: *config_mod.Config, cli: *const cli_mod.CliArgs) !void {
     if (cli.effect_name) |e| {
         const v = try allocator.dupe(u8, e);
         allocator.free(cfg.effect);
@@ -1161,15 +1199,6 @@ fn applyCliOverrides(allocator: std.mem.Allocator, loaded: config_mod.Config, cl
         if (cfg.theme) |old| allocator.free(old);
         cfg.theme = v;
     }
-    if (cli.output) |o| {
-        const v = try allocator.dupe(u8, o);
-        if (cfg.output) |old| allocator.free(old);
-        cfg.output = v;
-        // Pinning from the command line changes the wait default too.
-        if (!cfg.output_wait_set) cfg.output_wait = config_mod.defaultOutputWait(cfg.output);
-    }
-    config_mod.applyOutputOverride(&cfg, allocator, cfg.output);
-    return cfg;
 }
 
 /// Hot-reload the TOML config. The renderer applies theme, effect and shader;
@@ -1179,12 +1208,16 @@ fn reloadConfig(
     cfg: *config_mod.Config,
     r: *renderer_mod.Renderer,
     trans: *transition.TransitionState,
+    cli: *const cli_mod.CliArgs,
     active_output: []const u8,
 ) !void {
     var new_cfg = try config_mod.load(allocator, cfg.config_path);
     errdefer config_mod.deinit(&new_cfg, allocator);
 
     config_mod.applyOutputOverride(&new_cfg, allocator, active_output);
+    // Reapply the startup effect/theme/shader overrides; otherwise the first
+    // config change would silently revert them to whatever the file says.
+    try applyCliEffectShaderTheme(allocator, &new_cfg, cli);
 
     trans.transition_duration = new_cfg.transition_duration;
     trans.cursor_smoothing = new_cfg.cursor_smoothing;

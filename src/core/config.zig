@@ -363,6 +363,27 @@ pub fn expandHome(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
 /// config file, preserving everything else verbatim. If the config doesn't
 /// exist, it's created with just the theme line. Written atomically via
 /// temp-file + rename so a running daemon either sees the old or new content.
+fn appendTomlBasicString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try out.append(allocator, '"');
+    for (s) |c| switch (c) {
+        '\\' => try out.appendSlice(allocator, "\\u005C"),
+        '"' => try out.appendSlice(allocator, "\\u0022"),
+        '\n' => try out.appendSlice(allocator, "\\u000A"),
+        '\r' => try out.appendSlice(allocator, "\\u000D"),
+        '\t' => try out.appendSlice(allocator, "\\u0009"),
+        else => {
+            if (c < 0x20 or c == 0x7f) {
+                var buf: [8]u8 = undefined;
+                const hex = try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c});
+                try out.appendSlice(allocator, hex);
+            } else {
+                try out.append(allocator, c);
+            }
+        },
+    };
+    try out.append(allocator, '"');
+}
+
 pub fn setTheme(allocator: std.mem.Allocator, config_path: []const u8, new_theme: []const u8) !void {
     const contents: []u8 = iohelp.readFileAlloc(allocator, config_path, 1024 * 1024) catch |err| switch (err) {
         error.FileNotFound => try allocator.alloc(u8, 0),
@@ -390,7 +411,11 @@ pub fn setTheme(allocator: std.mem.Allocator, config_path: []const u8, new_theme
         }
     }
 
-    const line = try std.fmt.allocPrint(allocator, "theme = \"{s}\"", .{new_theme});
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(allocator);
+    try line_buf.appendSlice(allocator, "theme = ");
+    try appendTomlBasicString(&line_buf, allocator, new_theme);
+    const line = try line_buf.toOwnedSlice(allocator);
     defer allocator.free(line);
 
     const out = if (theme_start) |s| blk: {
@@ -411,12 +436,7 @@ pub fn setTheme(allocator: std.mem.Allocator, config_path: []const u8, new_theme
     defer allocator.free(out);
 
     if (std.fs.path.dirname(config_path)) |dir| try iohelp.makePath(dir);
-
-    // Atomic write
-    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{config_path});
-    defer allocator.free(tmp);
-    try iohelp.writeFile(tmp, out);
-    try iohelp.rename(tmp, config_path);
+    try writeConfigAtomic(allocator, config_path, out);
 }
 
 fn isThemeLine(trimmed: []const u8) bool {
@@ -880,33 +900,166 @@ fn isPathPrefix(prefix: []const u8, full: []const u8) bool {
     return std.mem.startsWith(u8, full, prefix) and full[prefix.len] == 0x1f;
 }
 
-fn rejectInlineOutput(contents: []const u8) !void {
+/// Split `lhs` (a TOML key) into segments without counting dots inside
+/// quoted keys. Returns null when the key is malformed.
+fn splitKey(arena: std.mem.Allocator, lhs: []const u8) ?[]const []const u8 {
+    return splitPath(arena, lhs) catch null;
+}
+
+fn hasDottedKey(arena: std.mem.Allocator, contents: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, contents, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var i: usize = 0;
+        var quote: u8 = 0;
+        var eq: ?usize = null;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (quote != 0) {
+                if (quote == '"' and c == '\\') {
+                    i += 1;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+            } else if (c == '"' or c == '\'') {
+                quote = c;
+            } else if (c == '=') {
+                eq = i;
+                break;
+            }
+        }
+        const e = eq orelse continue;
+        const lhs = std.mem.trim(u8, line[0..e], " \t");
+        const segs = splitKey(arena, lhs) orelse continue;
+        if (segs.len > 1) return true;
+    }
+    return false;
+}
+
+fn rejectInlineOutput(arena: std.mem.Allocator, contents: []const u8) !void {
     var it = std.mem.splitScalar(u8, contents, '\n');
-    while (it.next()) |line| {
-        const t = std.mem.trim(u8, line, " \t\r");
-        if (t.len == 0 or t[0] == '#') continue;
-        const key_end = std.mem.indexOfAny(u8, t, " \t=") orelse t.len;
-        const key = t[0..key_end];
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var i: usize = 0;
+        var quote: u8 = 0;
+        var eq: ?usize = null;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (quote != 0) {
+                if (quote == '"' and c == '\\') {
+                    i += 1;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+            } else if (c == '"' or c == '\'') {
+                quote = c;
+            } else if (c == '=') {
+                eq = i;
+                break;
+            }
+        }
+        const e = eq orelse continue;
+        const segs = splitKey(arena, std.mem.trim(u8, line[0..e], " \t")) orelse continue;
+        if (segs.len != 1) continue;
+        const key = segs[0];
         if (!std.mem.eql(u8, key, "outputs") and !std.mem.eql(u8, key, "output")) continue;
-        const rest = std.mem.trimStart(u8, t[key_end..], " \t");
-        if (rest.len != 0 and rest[0] == '=') {
+        const rest = std.mem.trim(u8, line[e + 1 ..], " \t\r");
+        if (rest.len != 0 and rest[0] == '{') {
             log.warn("inline 'outputs = {{ ... }}' cannot be edited; rewrite it as [outputs.\"<name>\"] sections", .{});
             return error.UnsupportedToml;
         }
     }
 }
 
-fn validateValueText(allocator: std.mem.Allocator, text: []const u8) !void {
+const OutputTarget = enum { new, legacy };
+
+fn pathHasPrefix(prefix: []const []const u8, path: []const []const u8) bool {
+    if (path.len < prefix.len) return false;
+    for (prefix, 0..) |seg, i| {
+        if (!std.mem.eql(u8, seg, path[i])) return false;
+    }
+    return true;
+}
+
+fn startsWithSegments(path: []const []const u8, prefix: []const []const u8) bool {
+    return pathHasPrefix(prefix, path);
+}
+
+fn outputTarget(arena: std.mem.Allocator, lines: []const []const u8, output: []const u8) !OutputTarget {
+    const secs = try scanSections(arena, lines);
+    const outputs_segs = [_][]const u8{ "outputs", output };
+    const legacy_segs = [_][]const u8{ "output", output };
+    const outputs_key = try canonicalPath(arena, &outputs_segs);
+    const legacy_key = try canonicalPath(arena, &legacy_segs);
+    var has_outputs = false;
+    var has_legacy = false;
+    for (secs) |s| {
+        // Section keys are canonical (0x1F separators), so compare the raw
+        // keys instead of re-splitting them: splitPath treats 0x1F as part of
+        // a segment and would skip every canonical section.
+        if (std.mem.eql(u8, s.key, outputs_key) or
+            (std.mem.startsWith(u8, s.key, outputs_key) and
+            s.key.len > outputs_key.len and s.key[outputs_key.len] == 0x1f))
+        {
+            has_outputs = true;
+        }
+        if (std.mem.eql(u8, s.key, legacy_key)) has_legacy = true;
+    }
+    // If the new format exists anywhere, legacy is not the effective format:
+    // applyOutputOverride prefers `outputs` and ignores a leftover [output.X].
+    if (has_outputs) return .new;
+    if (has_legacy) return .legacy;
+    return .new;
+}
+
+fn parseOriginalTable(arena: std.mem.Allocator, contents: []const u8) ?toml.Table {
+    var parser = toml.Parser(toml.Table).init(arena);
+    const result = parser.parseString(contents) catch return null;
+    // The table lives in the arena for the duration of editConfig; it is only
+    // used to look up the old type of each key before writing.
+    return result.value;
+}
+
+fn valueAt(root: ?toml.Table, segs: []const []const u8) ?toml.Value {
+    var t = root orelse return null;
+    for (segs, 0..) |seg, i| {
+        const v = t.get(seg) orelse return null;
+        if (i + 1 < segs.len) {
+            if (v != .table) return null;
+            t = v.table.*;
+        } else {
+            return v;
+        }
+    }
+    return null;
+}
+
+fn valueTag(v: toml.Value) []const u8 {
+    return switch (v) {
+        .string => "string",
+        .integer => "integer",
+        .float => "float",
+        .boolean => "boolean",
+        .date => "date",
+        .time => "time",
+        .datetime => "datetime",
+        .array => "array",
+        .table => "table",
+    };
+}
+
+fn validateValueText(allocator: std.mem.Allocator, text: []const u8) !toml.Value {
     const src = try std.fmt.allocPrint(allocator, "v = {s}", .{text});
-    defer allocator.free(src);
     var parser = toml.Parser(toml.Table).init(allocator);
-    defer parser.deinit();
     const result = parser.parseString(src) catch {
         log.warn("--set value is not a valid TOML value: {s}", .{text});
         return error.InvalidValue;
     };
-    defer result.deinit();
-    if (result.value.get("v") == null) return error.InvalidValue;
+    // The value is kept in the editConfig arena; do not deinit it here.
+    const v = result.value.get("v") orelse return error.InvalidValue;
+    return v;
 }
 
 /// Parse a TOML value literal and return its string payload (null when the
@@ -928,15 +1081,43 @@ pub fn parseStringValue(allocator: std.mem.Allocator, text: []const u8) !?[]cons
 
 /// Pure text transform behind `--set`: returns the new file contents. The
 /// caller owns the returned slice.
-pub fn editConfig(allocator: std.mem.Allocator, contents: []const u8, sets: []const Set, opts: SetOptions) ![]u8 {
+pub fn isOutputScopedKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "outputs.") or std.mem.startsWith(u8, key, "output.");
+}
+
+/// A dotted key that starts with `output`/`outputs` names an output section.
+/// `--output` should target it explicitly; without it we would create a new
+/// section instead of editing the intended monitor, and with it the key would
+/// duplicate the section. Refuse both rather than guess.
+fn rejectOutputScopedKey(key: []const u8, has_output: bool) !void {
+    if (!isOutputScopedKey(key)) return;
+    if (has_output) {
+        log.warn("--set key '{s}' already includes the output section; omit it when passing --output", .{key});
+    } else {
+        log.warn("--set key '{s}' targets an output; pass --output NAME", .{key});
+    }
+    return error.InvalidArgs;
+}
+
+fn editConfig(allocator: std.mem.Allocator, contents: []const u8, sets: []const Set, opts: SetOptions) ![]u8 {
     if (std.mem.indexOf(u8, contents, "\"\"\"") != null or std.mem.indexOf(u8, contents, "'''") != null)
         return error.UnsupportedToml;
     if (sets.len == 0) return allocator.dupe(u8, contents);
-    if (opts.output != null) try rejectInlineOutput(contents);
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    if (opts.output != null) try rejectInlineOutput(arena, contents);
+
+    // `a.b = 1` is a dotted key: TOML creates `a` as a table, while the old
+    // editor treated the whole line as a key. Refusing it avoids writing a
+    // file the daemon will parse with a different meaning.
+    if (hasDottedKey(arena, contents)) {
+        log.warn("--set refuses dotted keys (e.g. 'a.b = 1'); edit that table with a section header instead", .{});
+        return error.UnsupportedToml;
+    }
+
+    const original = parseOriginalTable(arena, contents);
 
     var lines: std.ArrayList([]const u8) = .empty;
     defer lines.deinit(allocator);
@@ -950,19 +1131,41 @@ pub fn editConfig(allocator: std.mem.Allocator, contents: []const u8, sets: []co
     for (sets) |s| {
         const value = std.mem.trim(u8, s.value, " \t");
         if (value.len == 0) return error.InvalidValue;
-        try validateValueText(allocator, value);
+        const new_value = try validateValueText(arena, value);
 
         const key_segs = try splitPath(arena, s.key);
         const key_name = key_segs[key_segs.len - 1];
+        try rejectOutputScopedKey(s.key, opts.output != null);
 
         var sec_segs_buf: std.ArrayList([]const u8) = .empty;
         if (opts.output) |out| {
             if (out.len == 0) return error.BadKeyPath;
-            try sec_segs_buf.append(arena, "outputs");
+            // Keep the format the daemon actually reads for this monitor.
+            // A legacy [output.NAME] is only used when there is no
+            // [outputs] table at all; otherwise a stale legacy section would
+            // be edited but ignored by applyOutputOverride.
+            const target = try outputTarget(arena, lines.items, out);
+            try sec_segs_buf.append(arena, if (target == .legacy) "output" else "outputs");
             try sec_segs_buf.append(arena, out);
         }
         for (key_segs[0 .. key_segs.len - 1]) |seg| try sec_segs_buf.append(arena, seg);
         const sec_segs = sec_segs_buf.items;
+
+        var full_path_buf: std.ArrayList([]const u8) = .empty;
+        for (sec_segs) |seg| try full_path_buf.append(arena, seg);
+        try full_path_buf.append(arena, key_name);
+        const full_path = full_path_buf.items;
+
+        // Refuse a type change: `output_wait="5"` would be silently ignored
+        // by the daemon's integer reader, which is worse than a refusal.
+        if (original) |root| {
+            if (valueAt(root, full_path)) |old| {
+                if (!std.mem.eql(u8, valueTag(old), valueTag(new_value))) {
+                    log.warn("--set {s} changes type from {s} to {s}; refusing", .{ s.key, valueTag(old), valueTag(new_value) });
+                    return error.TypeMismatch;
+                }
+            }
+        }
 
         const canonical = try canonicalPath(arena, sec_segs);
         const secs = try scanSections(arena, lines.items);
@@ -1007,7 +1210,65 @@ pub fn editConfig(allocator: std.mem.Allocator, contents: []const u8, sets: []co
         try out.appendSlice(allocator, line);
     }
     if (lines.items.len != 0) try out.append(allocator, '\n');
+
+    // The edited file must be valid TOML for the daemon; this catches a
+    // bad insertion (duplicate table, stray key) before it is written.
+    var check = toml.Parser(toml.Table).init(arena);
+    _ = check.parseString(out.items) catch {
+        log.warn("refusing to write config: the edit does not produce valid TOML", .{});
+        return error.UnsupportedToml;
+    };
     return out.toOwnedSlice(allocator);
+}
+
+var tmp_counter: u32 = 0;
+
+/// Write `data` to `config_path` atomically, following a symlinked config
+/// to its target and restoring the target's mode. A temp file is created
+/// with O_EXCL (never a predictable symlink target) and renamed over the
+/// resolved path, so the symlink itself is preserved and the daemon sees one
+/// complete file.
+fn writeConfigAtomic(allocator: std.mem.Allocator, config_path: []const u8, data: []const u8) !void {
+    var path_buf: [4096]u8 = undefined;
+    const written = try std.fmt.bufPrint(&path_buf, "{s}", .{config_path});
+    path_buf[written.len] = 0;
+    const input_z = path_buf[0 .. written.len :0];
+    var resolved_buf: [4096]u8 = undefined;
+    const resolved = if (std.c.realpath(input_z.ptr, &resolved_buf)) |p| std.mem.span(p) else std.mem.span(input_z.ptr);
+
+    const i = iohelp.io();
+    const mode: std.posix.mode_t = blk: {
+        const st = std.Io.Dir.cwd().statFile(i, resolved, .{}) catch |err| switch (err) {
+            error.FileNotFound => break :blk 0o644,
+            else => return err,
+        };
+        break :blk st.permissions.toMode() & 0o7777;
+    };
+
+    tmp_counter +%= 1;
+    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}-{d}", .{
+        resolved,
+        std.c.getpid(),
+        tmp_counter,
+    });
+    defer allocator.free(tmp);
+
+    const f = std.Io.Dir.cwd().createFile(i, tmp, .{
+        .exclusive = true,
+        .permissions = .fromMode(mode),
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.FileExists,
+        else => return err,
+    };
+    defer f.close(i);
+    defer iohelp.deleteFile(tmp) catch {};
+    try f.writeStreamingAll(i, data);
+
+    if (std.fs.path.isAbsolute(resolved)) {
+        try std.Io.Dir.renameAbsolute(tmp, resolved, i);
+    } else {
+        try iohelp.rename(tmp, resolved);
+    }
 }
 
 /// Apply `sets` to the config file: one in-memory edit, one atomic
@@ -1024,10 +1285,141 @@ pub fn setValues(allocator: std.mem.Allocator, config_path: []const u8, sets: []
     defer allocator.free(out);
 
     if (std.fs.path.dirname(config_path)) |dir| try iohelp.makePath(dir);
-    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{config_path});
-    defer allocator.free(tmp);
-    try iohelp.writeFile(tmp, out);
-    try iohelp.rename(tmp, config_path);
+    try writeConfigAtomic(allocator, config_path, out);
+}
+
+test "appendTomlBasicString escapes quotes and control characters" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    try appendTomlBasicString(&buf, std.testing.allocator, "a\"b\\c\n\r\t\x1f");
+    try std.testing.expectEqualStrings("\"a\\u0022b\\u005Cc\\u000A\\u000D\\u0009\\u001f\"", buf.items);
+}
+
+test "setValues follows a symlinked config and preserves the target mode" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    {
+        var f = try tmp.dir.createFile(io, "real.toml", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "effect = \"particles\"\noutput_wait = 60\n");
+    }
+    try tmp.dir.setFilePermissions(io, "real.toml", .fromMode(0o600), .{});
+    try tmp.dir.symLink(io, "real.toml", "link.toml", .{});
+
+    const link_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/link.toml", .{tmp.sub_path});
+    defer allocator.free(link_path);
+    const target_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/real.toml", .{tmp.sub_path});
+    defer allocator.free(target_path);
+
+    try setValues(allocator, link_path, &.{.{ .key = "effect", .value = "\"fire\"" }}, .{});
+
+    const after = try iohelp.readFileAlloc(allocator, target_path, 1024 * 1024);
+    defer allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "effect = \"fire\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "output_wait = 60") != null);
+
+    const st = try std.Io.Dir.cwd().statFile(io, target_path, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+}
+
+test "setValues rewrites the config file in place" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var rel_buf: [4096]u8 = undefined;
+    const written = try std.fmt.bufPrint(&rel_buf, "{s}/{s}", .{ ".zig-cache/tmp", tmp.sub_path });
+    const rel_len = written.len;
+    rel_buf[rel_len] = 0;
+    const rel = rel_buf[0..rel_len :0];
+    const resolved = std.c.realpath(rel.ptr, &rel_buf) orelse return error.NoSpaceLeft;
+    const base = try allocator.dupe(u8, std.mem.span(resolved));
+    defer allocator.free(base);
+    const path = try std.fs.path.join(allocator, &.{ base, "hyprglaze.toml" });
+    defer allocator.free(path);
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    {
+        var f = try tmp.dir.createFile(io, "hyprglaze.toml", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "effect = \"particles\"\noutput_wait = 60\n");
+    }
+
+    try setValues(allocator, path, &.{.{ .key = "effect", .value = "\"fire\"" }}, .{});
+
+    const after = try iohelp.readFileAlloc(allocator, path, 1024 * 1024);
+    defer allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "effect = \"fire\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "output_wait = 60") != null);
+}
+
+test "editConfig refuses an output-scoped key without --output" {
+    const src = "[outputs.DP-1]\neffect = \"particles\"\n";
+    const sets = [_]Set{.{ .key = "outputs.DP-1.effect", .value = "\"fire\"" }};
+    try std.testing.expectError(error.InvalidArgs, editConfig(std.testing.allocator, src, &sets, .{}));
+}
+
+test "editConfig refuses an output-scoped key with --output" {
+    const src = "[outputs.DP-1]\neffect = \"particles\"\n";
+    const sets = [_]Set{.{ .key = "outputs.DP-1.effect", .value = "\"fire\"" }};
+    try std.testing.expectError(error.InvalidArgs, editConfig(std.testing.allocator, src, &sets, .{ .output = "DP-1" }));
+}
+
+test "editConfig refuses a nested type change" {
+    const src = "[particles]\ncount = 60\n";
+    const sets = [_]Set{.{ .key = "particles.count", .value = "\"7\"" }};
+    try std.testing.expectError(error.TypeMismatch, editConfig(std.testing.allocator, src, &sets, .{}));
+}
+
+test "editConfig refuses a quoted inline outputs table when --output is used" {
+    const src = "\"outputs\" = { DP-1 = { effect = \"particles\" } }\n";
+    const sets = [_]Set{.{ .key = "effect", .value = "\"fire\"" }};
+    try std.testing.expectError(error.UnsupportedToml, editConfig(std.testing.allocator, src, &sets, .{ .output = "DP-1" }));
+}
+
+test "editConfig refuses a type change" {
+    const src = "output_wait = 60\n";
+    const sets = [_]Set{.{ .key = "output_wait", .value = "\"5\"" }};
+    try std.testing.expectError(error.TypeMismatch, editConfig(std.testing.allocator, src, &sets, .{}));
+}
+
+test "editConfig refuses to rewrite a dotted key" {
+    const src = "a.b = 1\neffect = \"particles\"\n";
+    const sets = [_]Set{.{ .key = "effect", .value = "\"fire\"" }};
+    try std.testing.expectError(error.UnsupportedToml, editConfig(std.testing.allocator, src, &sets, .{}));
+}
+
+test "editConfig refuses an inline outputs table when --output is used" {
+    const src = "outputs = { DP-1 = { effect = \"particles\" } }\n";
+    const sets = [_]Set{.{ .key = "effect", .value = "\"fire\"" }};
+    try std.testing.expectError(error.UnsupportedToml, editConfig(std.testing.allocator, src, &sets, .{ .output = "DP-1" }));
+}
+
+test "editConfig edits the legacy [output.NAME] section when there is no [outputs]" {
+    const src = "[output.DP-1]\neffect = \"particles\"\n";
+    const sets = [_]Set{.{ .key = "effect", .value = "\"fire\"" }};
+    const out = try editConfig(std.testing.allocator, src, &sets, .{ .output = "DP-1" });
+    defer std.testing.allocator.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "[output.DP-1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "effect = \"fire\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[outputs.DP-1]") == null);
+}
+
+test "editConfig prefers [outputs.*] over a stale [output.NAME]" {
+    const src = "[outputs.DP-1]\neffect = \"particles\"\n[output.DP-1]\neffect = \"fire\"\n";
+    const sets = [_]Set{.{ .key = "effect", .value = "\"orb\"" }};
+    const out = try editConfig(std.testing.allocator, src, &sets, .{ .output = "DP-1" });
+    defer std.testing.allocator.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "[outputs.DP-1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "effect = \"orb\"") != null);
+    // The legacy section is untouched; applyOutputOverride ignores it.
+    try std.testing.expect(std.mem.indexOf(u8, out, "[output.DP-1]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "effect = \"fire\"") != null);
 }
 
 test "editConfig replaces a top-level key and keeps everything else" {

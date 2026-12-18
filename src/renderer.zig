@@ -436,36 +436,56 @@ pub const Renderer = struct {
             self.pal = null;
         }
 
-        const fresh = effects.Effect.init(new.effect, self.allocator, self.width, self.height, new) catch |err| {
-            log.warn("effect '{s}' failed: {} — keeping the current effect", .{ new.effect, err });
-            return err;
-        };
+        // Build the replacement effect before anything is torn down, so a
+        // failure leaves the old effect running. The new program is compiled
+        // before either side is swapped: if it fails, both the old effect and
+        // the old program/path stay live, instead of leaving a new effect
+        // attached to a stale program.
+        var fresh = try effects.Effect.init(new.effect, self.allocator, self.width, self.height, new);
         const name_changed = !std.mem.eql(u8, old.effect, new.effect);
-        self.install(fresh);
-        log.info("effect {s}: {s}", .{ if (name_changed) "switched" else "reloaded", new.effect });
 
-        // Shader — explicit config, else the effect's default.
-        const desired = if (new.shader.len > 0) new.shader else self.fx().defaultShader();
+        // The default shader belongs to the NEW effect, not the old one.
+        // Otherwise switching effects with no explicit shader compiles the
+        // previous effect's shader with the new effect's name.
+        const desired = if (new.shader.len > 0)
+            new.shader
+        else
+            (effects.Effect.defaultShaderFor(new.effect) orelse new.shader);
         const new_path = try config_mod.expandHome(self.allocator, desired);
-        // The source the program is built from depends on the effect, not
-        // only on the path: the shadertoy effect wraps, nothing else does. So
-        // an effect switch recompiles even when `shader` is pinned to the same
-        // file. The path comparison alone would keep the unwrapped program.
+        var own_new_path = true;
+        defer if (own_new_path) self.allocator.free(new_path);
         const channels_changed = shadertoyChannelsChanged(self, old, new);
-        if (std.mem.eql(u8, new_path, self.shader_path) and !name_changed and !channels_changed) {
-            self.allocator.free(new_path);
+
+        const same_shader = std.mem.eql(u8, new_path, self.shader_path);
+        if (same_shader and !name_changed and !channels_changed) {
+            // Only the effect params changed; keep the program and path.
+            self.install(fresh);
+            log.info("effect {s}: {s}", .{ if (name_changed) "switched" else "reloaded", new.effect });
             if (self.pal) |*p| self.prog.setPalette(p);
             return;
         }
-        errdefer self.allocator.free(new_path);
-        var new_prog = try compileShader(self.allocator, new_path, self.effect_name);
+
+        // Compile and configure the new program while the old one is still
+        // installed. On error, `fresh` is deinitialized here and the renderer
+        // still points at the old effect/program/path.
+        var new_prog = compileShader(self.allocator, new_path, new.effect) catch |err| {
+            fresh.deinit();
+            return err;
+        };
         if (self.pal) |*p| new_prog.setPalette(p);
+
+        // Commit point: install the effect, then swap the program. Neither
+        // call can fail after this point.
+        self.install(fresh);
+        log.info("effect {s}: {s}", .{ if (name_changed) "switched" else "reloaded", new.effect });
         self.prog.deinit();
         self.prog = new_prog;
         self.reset_shader_time = true;
-        log.info("shader reloaded: {s}", .{new_path});
-        self.allocator.free(self.shader_path);
+        const old_path = self.shader_path;
         self.shader_path = new_path;
+        own_new_path = false;
+        self.allocator.free(old_path);
+        log.info("shader reloaded: {s}", .{new_path});
     }
 };
 
