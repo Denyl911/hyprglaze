@@ -90,8 +90,13 @@ jobs:
           git clone . /tmp/hyprglaze
           cd /tmp/hyprglaze
           sed -i 's#git+https://github.com/slastra/hyprglaze.git#git+file:///tmp/hyprglaze#' PKGBUILD
-          makepkg --printsrcinfo >/dev/null
-          makepkg -sf --nodeps
+          # makepkg refuses to run as root, and the Arch container is root.
+          useradd -m builder
+          chown -R builder:builder /tmp/hyprglaze
+          runuser -u builder -- env HOME=/home/builder PATH="$PATH" \
+            ZIG_GLOBAL_CACHE_DIR=/home/builder/.cache/zig \
+            ZIG_LOCAL_CACHE_DIR=/home/builder/.cache/zig \
+            bash -c 'cd /tmp/hyprglaze && makepkg --printsrcinfo >/dev/null && makepkg -sf --nodeps'
           pkg=$(ls hyprglaze-git-*.pkg.tar.zst | head -1)
           pacman -Qlp "$pkg" | grep -q 'usr/bin/hyprglaze'
           pacman -Qlp "$pkg" | grep -q 'usr/lib/systemd/user/hyprglaze@.service'
@@ -109,7 +114,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential git libwayland-dev libglvnd-dev \
-            libegl1-mesa-dev libgles2-mesa-dev libpulse-dev stb-dev
+            libegl1-mesa-dev libgles2-mesa-dev libpulse-dev libstb-dev
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
