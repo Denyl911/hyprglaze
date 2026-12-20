@@ -6,42 +6,44 @@ Wayland shader wallpaper daemon for Hyprland that reacts to your windows, cursor
 https://github.com/user-attachments/assets/5eb43773-07c5-4cc6-905c-358fdd956964
 
 
-hyprglaze renders GLSL shaders and modular effects on the background layer. The wallpaper knows what is happening above it: window geometry, focus, cursor position, and system audio all feed the shaders in real time.
+hyprglaze draws GLSL shaders and effects on the background layer. The wallpaper
+knows what's above it: window geometry, focus, cursor position and system
+audio feed the shaders in real time.
 
 ## What this fork adds
 
-This is a fork of [slastra/hyprglaze](https://github.com/slastra/hyprglaze),
-kept merged with upstream. On top of it:
+A fork of [slastra/hyprglaze](https://github.com/slastra/hyprglaze), kept up to
+date with upstream. It adds:
 
-- **Shadertoy effect host** (`effect = "shadertoy"`): runs any shader written
-  against Shadertoy's `mainImage` convention, including the bundled
-  [kde-shader-wallpaper](kde-shader-wallpaper/) library. Full Shadertoy uniform
-  set (`iDate`, `iFrame`, `iTimeDelta`, `iFrameRate`, `iSampleRate`,
-  `iChannelResolution`, `iChannelTime`), `channel0..3` image inputs with real
-  resolution, and an optional audio-reactive `iChannel0` (`audio = true`).
+- **Shadertoy effect host** (`effect = "shadertoy"`): runs shaders written for
+  Shadertoy's `mainImage`, including the bundled
+  [kde-shader-wallpaper](kde-shader-wallpaper/) library. It covers the Shadertoy
+  uniform set (`iDate`, `iFrame`, `iTimeDelta`, `iFrameRate`, `iSampleRate`,
+  `iChannelResolution`, `iChannelTime`), `channel0..3` image inputs at their
+  real resolution, and an optional audio-reactive `iChannel0` (`audio = true`).
   `zig build shadertoy-wrap -- file.frag` prints the wrapped source for
   validation. [docs/effects.md](docs/effects.md#shadertoy-effect).
-- **Per-output configuration**: `[outputs."<name>"]` overrides effect, shader,
-  theme and the transition/cursor/geometry knobs per monitor, so one config
-  drives a different wallpaper on each display.
+- **Per-output configuration**: `[outputs."<name>"]` lets each monitor override
+  the effect, shader, theme and transition/cursor/geometry settings, so
+  different screens can run different wallpapers from one config.
   [docs/configuration.md](docs/configuration.md#per-output-configuration).
 - **Special-workspace (scratchpad) tracking on Hyprland 0.57**: 0.57 lists
-  special workspaces with a nil id. Upstream guards the resulting watcher
-  crash; this fork also keys specials by monitor + name so scratchpad windows
-  stay in the tracked strip while a special is open. Verified on 0.57.2 in the
-  nested harness.
+  special workspaces with a nil id. Upstream guards the watcher crash that
+  causes; this fork also keys specials by monitor + name, so scratchpad windows
+  stay tracked while a special workspace is open. Tested on 0.57.2 in the nested
+  harness.
 
 ## Features
 
 - Renders behind all windows via wlr-layer-shell, on a chosen monitor or one instance per monitor
 - Draws at the monitor's native resolution on scaled displays, via fractional-scale and viewporter
 - Shadertoy-compatible GLSL uniforms (iResolution, iTime, iMouse, iWindow)
-- Tracks every visible window through Hyprland's own move and resize animations and follows interactive drags exactly
+- Follows visible windows through Hyprland's own move and resize animations, including interactive drags
 - Gets compositor state pushed from a small Lua watcher inside Hyprland, so geometry stays live even mid-drag
 - Captures system audio through PipeWire/PulseAudio, auto-detecting the output monitor
 - Ships 365 Gogh terminal color schemes as palette uniforms; sprites recolor to match the theme
 - Loads pluggable effects, each with its own TOML config section, and reloads config live (including the effect)
-- Runs real simulations where an effect calls for one: substepped XPBD ball physics with windows as moving colliders, 2D laser ray tracing, space-limited plant growth
+- Some effects run actual simulations: substepped XPBD ball physics with windows as moving colliders, 2D laser ray tracing, space-limited plant growth
 - Includes an animated desktop buddy, optionally driven by Claude Haiku on AWS Bedrock
 
 ## Effects
@@ -85,15 +87,13 @@ kept merged with upstream. On top of it:
 
 ### Requirements
 
-hyprglaze talks to Hyprland through its Lua config manager, which means Hyprland 0.55 or newer configured with `hyprland.lua` rather than the classic `hyprland.conf`. At startup the daemon installs a watcher into the compositor's Lua state; if your Hyprland runs a classic config, hyprglaze will refuse to start.
+You need Hyprland 0.55 or newer, configured with `hyprland.lua` rather than the
+classic `hyprland.conf`. At startup hyprglaze installs a watcher into the
+compositor's Lua state; on a classic config it refuses to start.
 
-Developed and tested against 0.56.2. The watcher reads the monitor list through `hl.get_monitors()`; where that is unavailable it degrades to emitting only a heartbeat, which leaves the wallpaper running but tracking nothing, so prefer a recent Hyprland.
-
-### From the AUR
-
-```
-yay -S hyprglaze-git
-```
+Developed and tested against 0.56.2. The watcher reads monitors through
+`hl.get_monitors()`. Where that isn't available, it only sends a heartbeat: the
+wallpaper runs, but tracks nothing. Use a recent Hyprland.
 
 ### From source
 
@@ -103,8 +103,8 @@ zig build
 zig build run
 ```
 
-To install system-wide (binary, shaders, sprite sheet and the systemd user
-units, the same layout as the package):
+To install under `/usr` (the binary, shaders, sprite sheet and systemd user
+units):
 
 ```
 sudo zig build --release=safe --prefix /usr
@@ -136,9 +136,9 @@ Without `--output` the wallpaper lands on the monitor that has focus at startup.
 
 ## Scripting and desktop shells
 
-The running daemon is configured through the TOML file. These verbs edit or
-read it without a control socket, and every write is atomic and
-comment-preserving, so a running instance hot-reloads it immediately:
+You configure the running daemon through its TOML file. These commands read or
+edit that file directly, with no control socket. Writes are atomic and keep
+comments intact, so a running instance reloads the change right away:
 
 ```sh
 hyprglaze --set 'effect="fire"'                          # one key
@@ -153,15 +153,16 @@ hyprglaze --preview s.png --effect shadertoy --shader x.frag   # Shadertoy PNG
 
 `--preview` renders one effect (or Shadertoy shader) on a surfaceless GL
 context and writes a PNG plus a sidecar `<png>.json` with `stddev`/`blank`
-(a few effects render flat headlessly). `--preview-size WxH` and
-`--preview-frames N` tune it; the Noctalia plugin uses this for thumbnails.
+(a few effects render flat headlessly). `--preview-size WxH` sets the output
+size, `--preview-frames N` the frame count. The Noctalia plugin uses `--preview`
+for thumbnails.
 
-Bundled shaders resolve relative to the CWD, `/usr/share/hyprglaze`, then
-`$XDG_DATA_HOME/hyprglaze`, `~/.local/share/hyprglaze` and the executable's
-own prefix — so a `--prefix ~/.local` install and headless previews work from
-any directory. A `~/.config/hyprglaze/themes.json` is **merged** over the
-bundled themes (same name overrides), which is how generated themes such as a
-live shell palette can be added without hiding the rest.
+Bundled shaders are looked for in the current directory, `/usr/share/hyprglaze`,
+`$XDG_DATA_HOME/hyprglaze`, `~/.local/share/hyprglaze` and the executable's own
+prefix. That order is what lets a `--prefix ~/.local` install and headless
+previews work from any directory. `~/.config/hyprglaze/themes.json` is merged
+over the bundled themes, with entries of the same name winning, so generated
+themes such as a live shell palette can be added without hiding the rest.
 
 Every instance writes `$XDG_RUNTIME_DIR/hyprglaze/<output>.json` (pid, effect,
 theme, `reload_seq`, `ok`/`last_error`) for supervisors, removed on a clean
@@ -169,12 +170,12 @@ exit; `--status-file ""` disables it.
 [docs/noctalia-integration.md](docs/noctalia-integration.md) covers the
 Noctalia plugin design built on these verbs.
 
-A templated systemd unit is packaged as well (`systemctl --user enable --now hyprglaze@DP-1`),
-but it is `WantedBy=graphical-session.target`, which only something like uwsm
-reaches. If Hyprland is started directly, from a display manager or a
-`start-hyprland` script, that target is never activated, so the units run once
-because of `--now` and are gone after the next login. Use the `exec_cmd` form
-there.
+hyprglaze also ships a templated systemd unit
+(`systemctl --user enable --now hyprglaze@DP-1`), but it's
+`WantedBy=graphical-session.target`, which only tools like uwsm start. If you
+launch Hyprland yourself, from a display manager or a `start-hyprland` script,
+that target never activates. The units then run once because of `--now` and are
+gone after the next login, so use the `exec_cmd` form.
 
 [docs/configuration.md](docs/configuration.md#multiple-monitors) covers what
 happens when a monitor goes away and comes back.
@@ -203,11 +204,11 @@ covers audio sinks and the AI buddy setup.
 
 ## How it works
 
-Most Hyprland companions poll the IPC socket. hyprglaze installs a small Lua
-watcher inside the compositor that pushes window and cursor changes over
-socket2 only when something moves, and replays Hyprland's own animation curves
-so the shaders see windows where they are drawn, not where they are going.
-[docs/architecture.md](docs/architecture.md) has the details.
+Most Hyprland companions poll the IPC socket. hyprglaze instead installs a
+small Lua watcher inside the compositor. It pushes window and cursor changes
+over socket2 only when something moves, and replays Hyprland's own animation
+curves, so the shaders see windows where they are drawn, not where they're
+going. [docs/architecture.md](docs/architecture.md) has the details.
 
 ## Development
 
