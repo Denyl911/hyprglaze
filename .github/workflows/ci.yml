@@ -97,7 +97,9 @@ jobs:
             ZIG_GLOBAL_CACHE_DIR=/home/builder/.cache/zig \
             ZIG_LOCAL_CACHE_DIR=/home/builder/.cache/zig \
             bash -c 'cd /tmp/hyprglaze && makepkg --printsrcinfo >/dev/null && makepkg -sf --nodeps'
-          pkg=$(ls hyprglaze-git-*.pkg.tar.zst | head -1)
+          # Exclude the -debug split package, which sorts first and has
+          # neither the binary path nor the unit files checked below.
+          pkg=$(ls hyprglaze-git-*.pkg.tar.zst | grep -v -- -debug- | head -1)
           pacman -Qlp "$pkg" | grep -q 'usr/bin/hyprglaze'
           pacman -Qlp "$pkg" | grep -q 'usr/lib/systemd/user/hyprglaze@.service'
           pacman -U --noconfirm --needed "$pkg"
