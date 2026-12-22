@@ -162,7 +162,11 @@ pub const Context = struct {
             const wave = cap.getWaveform();
             var pixels: [256 * 2 * 4]u8 = undefined;
             for (0..256) |x| {
-                const v: u8 = @intFromFloat((wave[x] * 0.5 + 0.5) * 255.0);
+                // Raw float PCM is not bounded to [-1, 1] (loud music clips
+                // past it), and @intFromFloat panics on an out-of-range
+                // value in safe builds. Clamp first; NaN lands at an edge.
+                const s = std.math.clamp(wave[x], -1.0, 1.0);
+                const v: u8 = @intFromFloat((s * 0.5 + 0.5) * 255.0);
                 pixels[x * 4 + 0] = v;
                 pixels[x * 4 + 1] = v;
                 pixels[x * 4 + 2] = v;
