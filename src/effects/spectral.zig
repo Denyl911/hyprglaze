@@ -70,14 +70,106 @@ pub fn fftInPlace(re: *[fft_n]f32, im: *[fft_n]f32) void {
 /// Mono-mix, Hann-window, FFT, magnitude spectrum — one capture frame in,
 /// 65 bin magnitudes out (bin width ~60Hz).
 pub fn magnitudes(wave: *const [256]f32) [n_bins]f32 {
+    return magnitudesImpl(wave).mags;
+}
+
+/// Capture frame rate in Hz: one published waveform per `AudioCapture`
+/// read (see audio.zig's `frames_per_read`, a sixtyeth of a second).
+const capture_fps: f32 = 60.0;
+
+fn magnitudesImpl(wave: *const [256]f32) struct { mags: [n_bins]f32, bin_width_hz: f32 } {
     var re: [fft_n]f32 = undefined;
     var im: [fft_n]f32 = @splat(0);
     for (0..fft_n) |i| re[i] = (wave[i] + wave[fft_n + i]) * 0.5 * hann[i];
     fftInPlace(&re, &im);
     var mags: [n_bins]f32 = undefined;
     for (0..n_bins) |k| mags[k] = @sqrt(re[k] * re[k] + im[k] * im[k]);
-    return mags;
+    // The 128 samples span the capture's averaged window; against the
+    // true 44.1kHz that is ~344Hz/bin, but they are NOT raw 44.1kHz
+    // samples (see the module header), so the Shadertoy spectrum below
+    // is stretched by ~5.7x in frequency. Real fix is the capture
+    // resolution (512), not arithmetic here.
+    return .{ .mags = mags, .bin_width_hz = audio_mod.sample_rate_hz / @as(f32, fft_n) };
 }
+
+/// IEEE 754 binary16, for `GL_RGBA16F` texture uploads. Zig 0.17 has no
+/// `@floatToHalf`; this is round-to-nearest-even with flush of subnormals
+/// below the smallest normal, saturating infinities and NaNs to max.
+pub fn floatToHalfBits(v: f32) u16 {
+    if (std.math.isNan(v)) return 0x7e00;
+    if (std.math.isInf(v)) return if (v > 0) 0x7c00 else 0xfc00;
+    const sign: u16 = if (std.math.signbit(v)) 0x8000 else 0;
+    const mag = @abs(v);
+    if (mag == 0) return sign;
+    if (mag < 6.104e-5) return sign; // below smallest normal: flush to zero
+    if (mag >= 65520.0) return sign | 0x7c00;
+
+    var bits: u32 = @bitCast(mag);
+    const exp32: i32 = @intCast((bits >> 23) & 0xff);
+    var exp: i32 = exp32 - 127 + 15;
+    bits &= 0x7fffff;
+    // Round to nearest even on the discarded 13 bits.
+    const rem = bits & 0x1fff;
+    var mant: u32 = bits >> 13;
+    if (rem > 0x1000 or (rem == 0x1000 and (mant & 1) == 1)) {
+        mant += 1;
+        if (mant == 0x400) {
+            mant = 0;
+            exp += 1;
+        }
+    }
+    if (exp >= 31) return sign | 0x7c00;
+    return sign | (@as(u16, @intCast(exp)) << 10) | @as(u16, @intCast(mant));
+}
+
+/// Shadertoy audio texture rows, as shaders (and the KDE host) read them:
+/// row 0 at `y≈0.25` is the magnitude spectrum, `x` = bin index, values
+/// WebAudio-style in [0,1]; row 1 at `y≈0.75` is the waveform mapped from
+/// [-1,1] to [0,1] (raw PCM can exceed ±1 on loud passages and is clamped
+/// first — the conversion must never panic in safe builds). State lives
+/// here so the smoothing is frame-rate dependent like WebAudio's.
+pub const ShadertoyAudio = struct {
+    /// Temporal smoothing for the spectrum row (WebAudio analogue): the
+    /// factor kept from the previous frame each update.
+    smoothing: f32 = 0.8,
+    /// Frame-rate the smoothing constant was tuned for.
+    fps: f32 = capture_fps,
+    spec: [n_bins]f32 = @splat(0),
+
+    const Step = f32;
+
+    /// WebAudio `getByteFrequencyData` normalization: amplitude → dB →
+    /// [0,1] over [-100, -30] dB, clamped. A full-scale bin reads 1.0.
+    pub fn normalize(amp: f32) f32 {
+        const db = 20.0 * @log10(@max(amp, 1e-6));
+        return std.math.clamp((db + 100.0) / 70.0, 0.0, 1.0);
+    }
+
+    /// One capture frame in, the two texture rows out. `dt` keeps the
+    /// smoothing matched to ~60 Hz regardless of display refresh.
+    pub const Rows = struct { spec: [n_bins]f32, wave: [256]f32 };
+
+    pub fn rows(self: *ShadertoyAudio, wave: *const [256]f32, dt: f32) Rows {
+        const impl = magnitudesImpl(wave);
+        // Hann coherent gain 0.5, single-sided ×2: a full-scale sine
+        // reads amplitude ~1.0 with 4/n, exactly like KDE's host.
+        const amp_norm: f32 = 4.0 / @as(f32, fft_n);
+        var spec: [n_bins]f32 = undefined;
+        const dt_s = @max(dt, 1e-4);
+        const keep = std.math.pow(f32, self.smoothing, dt_s * self.fps);
+        for (0..n_bins) |k| {
+            const target = normalize(impl.mags[k] * amp_norm);
+            self.spec[k] = keep * self.spec[k] + (1.0 - keep) * target;
+            spec[k] = self.spec[k];
+        }
+        var wav: [256]f32 = undefined;
+        for (0..256) |i| {
+            const s = std.math.clamp(wave[i], -1.0, 1.0);
+            wav[i] = (s + 1.0) * 0.5;
+        }
+        return .{ .spec = spec, .wave = wav };
+    }
+};
 
 /// Kick onset detector (whorl's design, generalized): log-compressed
 /// positive spectral flux over the kick bins (60-180Hz full weight,
@@ -236,4 +328,67 @@ test "in silence every level comes to exactly nothing, and stays a number worth 
         try std.testing.expectEqual(@as(f32, 0), s);
     }
     try std.testing.expectEqual(@as(f32, 0), bands.energy_ema);
+}
+
+test "floatToHalfBits round-trips the texture range and saturates" {
+    const halfToFloat = struct {
+        fn f(h: u16) f32 {
+            var out: u32 = @as(u32, h & 0x8000) << 16;
+            const e = (h >> 10) & 0x1f;
+            if (e == 0) return 0;
+            if (e == 31) return @bitCast(out | 0x7f800000);
+            out |= @as(u32, @intCast(@as(i32, e) - 15 + 127)) << 23;
+            out |= @as(u32, h & 0x3ff) << 13;
+            return @bitCast(out);
+        }
+    }.f;
+    for ([_]f32{ 0.0, 0.5, 1.0, 0.25, 0.1, -1.0, 65504.0 }) |v| {
+        try std.testing.expectApproxEqAbs(v, halfToFloat(floatToHalfBits(v)), @abs(v) * 0.001 + 1e-4);
+    }
+    try std.testing.expectEqual(@as(u16, 0x3c00), floatToHalfBits(1.0));
+    try std.testing.expectEqual(@as(u16, 0x7c00), floatToHalfBits(1e9));
+    try std.testing.expectEqual(@as(u16, 0x7c00), floatToHalfBits(std.math.inf(f32)));
+    try std.testing.expectEqual(@as(u16, 0x0000), floatToHalfBits(1e-8));
+    try std.testing.expect((floatToHalfBits(std.math.nan(f32)) & 0x7fff) != 0);
+}
+
+test "shadertoy normalization follows WebAudio byte-frequency mapping" {
+    // -100dB floors to 0, -30dB saturates to 1, -65dB sits in the middle.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), ShadertoyAudio.normalize(0.0), 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), ShadertoyAudio.normalize(1.0), 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), ShadertoyAudio.normalize(std.math.pow(f32, 10.0, -65.0 / 20.0)), 0.01);
+    // Beyond full scale clamps instead of wrapping.
+    try std.testing.expectEqual(@as(f32, 1.0), ShadertoyAudio.normalize(100.0));
+}
+
+test "shadertoy rows: silence is flat, loud sines light their bin, overrange clamps" {
+    var st = ShadertoyAudio{};
+    const silence: [256]f32 = @splat(0);
+    const r0 = st.rows(&silence, 1.0 / 60.0);
+    for (r0.spec) |v| try std.testing.expect(v < 0.02);
+    for (r0.wave) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.5), v, 1e-6);
+
+    // A sine near bin 8 of the 128-point FFT (1kHz at the nominal rate)
+    // must peak in the low bins and stay finite when overdriven past ±1.
+    var wave: [256]f32 = undefined;
+    for (0..128) |i| {
+        const mono = @sin(2.0 * std.math.pi * 8.0 * @as(f32, @floatFromInt(i)) / 128.0) * 4.0;
+        wave[i] = mono;
+        wave[128 + i] = mono;
+    }
+    var peak_bin: usize = 0;
+    var peak_val: f32 = 0;
+    for (0..40) |_| {
+        const r = st.rows(&wave, 1.0 / 60.0);
+        for (r.wave) |v| try std.testing.expect(v >= 0 and v <= 1);
+        for (r.spec, 0..) |v, k| {
+            try std.testing.expect(std.math.isFinite(v));
+            if (v > peak_val) {
+                peak_val = v;
+                peak_bin = k;
+            }
+        }
+    }
+    try std.testing.expect(peak_val > 0.8);
+    try std.testing.expect(peak_bin >= 5 and peak_bin <= 12);
 }

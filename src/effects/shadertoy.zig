@@ -25,6 +25,7 @@ const log = std.log.scoped(.shadertoy);
 const shader_mod = @import("../core/shader.zig");
 const texture_mod = @import("../core/texture.zig");
 const audio_mod = @import("audio.zig");
+const spectral_mod = @import("spectral.zig");
 const iohelp = @import("../core/io_helper.zig");
 const effects = @import("../effects.zig");
 const Uniforms = @import("uniforms.zig").Uniforms;
@@ -70,6 +71,11 @@ pub const Context = struct {
 
     /// Loaded textures (lazy). null until first upload attempt.
     channel_tex: [n_channels]?texture_mod.Texture = .{ null, null, null, null },
+    /// Spectrum smoothing + row building (see spectral.ShadertoyAudio).
+    audio_rows: spectral_mod.ShadertoyAudio = .{},
+    /// Whether this context's audio texture is half-float (probed once).
+    audio_half: ?bool = null,
+
     /// Whether a load was attempted for this channel.
     channel_loaded: [n_channels]bool = .{ false, false, false, false },
     /// Whether loading failed (so we don't retry every frame).
@@ -149,7 +155,11 @@ pub const Context = struct {
             self.channel_tex[i] = t;
         }
 
-        // Audio-reactive texture for channel 0 (waveform row).
+        // Audio texture for channel 0, Shadertoy/KDE layout (512x2):
+        // row 0 (y≈0.25) is the FFT spectrum, row 1 (y≈0.75) the waveform.
+        // Our capture is 256 samples (see spectral.zig), so texels past
+        // 256 in each row hold the edge value. Uploaded half-float when
+        // the driver accepts it, RGBA8 otherwise — same values either way.
         if (self.audio) |cap| {
             if (self.audio_tex == 0) {
                 c.glGenTextures(1, &self.audio_tex);
@@ -158,27 +168,12 @@ pub const Context = struct {
                 c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
                 c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
                 c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+                self.audio_half = probeHalfFloatTarget();
             }
             const wave = cap.getWaveform();
-            var pixels: [256 * 2 * 4]u8 = undefined;
-            for (0..256) |x| {
-                // Raw float PCM is not bounded to [-1, 1] (loud music clips
-                // past it), and @intFromFloat panics on an out-of-range
-                // value in safe builds. Clamp first; NaN lands at an edge.
-                const s = std.math.clamp(wave[x], -1.0, 1.0);
-                const v: u8 = @intFromFloat((s * 0.5 + 0.5) * 255.0);
-                pixels[x * 4 + 0] = v;
-                pixels[x * 4 + 1] = v;
-                pixels[x * 4 + 2] = v;
-                pixels[x * 4 + 3] = 255;
-                const base = (256 + x) * 4;
-                pixels[base + 0] = 0;
-                pixels[base + 1] = 0;
-                pixels[base + 2] = 0;
-                pixels[base + 3] = 255;
-            }
+            const r = self.audio_rows.rows(&wave, self.dt);
             c.glBindTexture(c.GL_TEXTURE_2D, self.audio_tex);
-            c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA, 256, 2, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &pixels);
+            uploadAudio(&r, self.audio_half.? );
         }
 
         var resolution: [n_channels][3]f32 = undefined;
@@ -186,7 +181,7 @@ pub const Context = struct {
             c.glActiveTexture(@as(c.GLenum, c.GL_TEXTURE0) + @as(c.GLuint, @intCast(unit)));
             if (unit == 0 and self.audio != null) {
                 c.glBindTexture(c.GL_TEXTURE_2D, self.audio_tex);
-                resolution[0] = .{ 256.0, 2.0, 1.0 };
+                resolution[0] = .{ 512.0, 2.0, 1.0 };
                 continue;
             }
             if (self.channel_tex[unit]) |tex| {
@@ -253,6 +248,77 @@ fn wallDate() [4]f32 {
         @floatFromInt(tm.tm_mday), // 1-31
         @floatFromInt(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec),
     };
+}
+
+const audio_tex_w = 512;
+const Rows = spectral_mod.ShadertoyAudio.Rows;
+
+/// Whether a 1×1 RGBA16F texture takes storage here (some drivers report
+/// the format but keep it incomplete). Probed once per context.
+fn probeHalfFloatTarget() bool {
+    var tex: c.GLuint = 0;
+    c.glGenTextures(1, &tex);
+    defer c.glDeleteTextures(1, &tex);
+    var fbo: c.GLuint = 0;
+    c.glGenFramebuffers(1, &fbo);
+    defer c.glDeleteFramebuffers(1, &fbo);
+    c.glBindTexture(c.GL_TEXTURE_2D, tex);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_NEAREST);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_NEAREST);
+    c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA16F, 1, 1, 0, c.GL_RGBA, c.GL_HALF_FLOAT, null);
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
+    c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, tex, 0);
+    const ok = c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) == c.GL_FRAMEBUFFER_COMPLETE;
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+    return ok;
+}
+
+fn specAt(r: *const Rows, x: usize) f32 {
+    return r.spec[@min(x, spectral_mod.n_bins - 1)];
+}
+
+fn waveAt(r: *const Rows, x: usize) f32 {
+    return r.wave[@min(x, 255)];
+}
+
+fn uploadAudio(r: *const Rows, half: bool) void {
+    if (half) {
+        var px: [audio_tex_w * 2 * 4]u16 = undefined;
+        for (0..audio_tex_w) |x| {
+            const s = spectral_mod.floatToHalfBits(specAt(r, x));
+            const w = spectral_mod.floatToHalfBits(waveAt(r, x));
+            const one: u16 = 0x3c00;
+            px[(0 * audio_tex_w + x) * 4 + 0] = s;
+            px[(0 * audio_tex_w + x) * 4 + 1] = s;
+            px[(0 * audio_tex_w + x) * 4 + 2] = s;
+            px[(0 * audio_tex_w + x) * 4 + 3] = one;
+            px[(1 * audio_tex_w + x) * 4 + 0] = w;
+            px[(1 * audio_tex_w + x) * 4 + 1] = w;
+            px[(1 * audio_tex_w + x) * 4 + 2] = w;
+            px[(1 * audio_tex_w + x) * 4 + 3] = one;
+        }
+        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA16F, audio_tex_w, 2, 0, c.GL_RGBA, c.GL_HALF_FLOAT, &px);
+    } else {
+        var px: [audio_tex_w * 2 * 4]u8 = undefined;
+        for (0..audio_tex_w) |x| {
+            const toByte = struct {
+                fn f(v: f32) u8 {
+                    return @intFromFloat(@round(std.math.clamp(v, 0.0, 1.0) * 255.0));
+                }
+            }.f;
+            const s = toByte(specAt(r, x));
+            const w = toByte(waveAt(r, x));
+            px[(0 * audio_tex_w + x) * 4 + 0] = s;
+            px[(0 * audio_tex_w + x) * 4 + 1] = s;
+            px[(0 * audio_tex_w + x) * 4 + 2] = s;
+            px[(0 * audio_tex_w + x) * 4 + 3] = 255;
+            px[(1 * audio_tex_w + x) * 4 + 0] = w;
+            px[(1 * audio_tex_w + x) * 4 + 1] = w;
+            px[(1 * audio_tex_w + x) * 4 + 2] = w;
+            px[(1 * audio_tex_w + x) * 4 + 3] = 255;
+        }
+        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, audio_tex_w, 2, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &px);
+    }
 }
 
 fn makeBlankTexture() c.GLuint {

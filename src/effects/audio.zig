@@ -8,6 +8,7 @@ const log = std.log.scoped(.audio);
 
 pub const samples_per_channel = 128;
 
+pub const sample_rate_hz: f32 = 44100.0;
 const sample_rate = 44100;
 const channels = 2;
 const frames_per_read = sample_rate / 60;
