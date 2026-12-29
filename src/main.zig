@@ -363,6 +363,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     for (0..raw0.window_count) |i| target_windows[i] = raw0.windows[i];
 
     var cached_cursor: [2]f32 = seed_cursor;
+    // Last pointer position from outside the focused window, for
+    // [cursor] ignore_in_window. Unscaled, so sensitivity applies once.
+    var held_cursor: ?[2]f32 = null;
 
     // Watcher health: reinstall when the heartbeat lapses (config reload
     // recreates the Lua state; someone may also eval it away). Attempts
@@ -536,7 +539,36 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 r.height,
                 r.scale,
             );
-            const raw_cursor = cached_cursor;
+            var raw_cursor = cached_cursor;
+
+            // [cursor] ignore_in_window: while the pointer is over the
+            // focused window, keep feeding the last position from outside
+            // it, so window work does not stir the effect.
+            if (cfg.cursor_ignore_in_window and cached_win_address != 0) {
+                var inside_focused = false;
+                for (cached_windows[0..cached_window_count]) |w| {
+                    if (w.address != cached_win_address) continue;
+                    inside_focused = raw_cursor[0] >= w.x and raw_cursor[0] <= w.x + w.w and
+                        raw_cursor[1] >= w.y and raw_cursor[1] <= w.y + w.h;
+                    break;
+                }
+                if (inside_focused) {
+                    if (held_cursor) |h| raw_cursor = h;
+                } else {
+                    held_cursor = raw_cursor;
+                }
+            }
+
+            // [cursor] sensitivity: amplify (or damp) the pointer's reach
+            // around the screen centre.
+            if (cfg.cursor_sensitivity != 1.0) {
+                const cx = r.width / 2.0;
+                const cy = r.height / 2.0;
+                raw_cursor = .{
+                    cx + (raw_cursor[0] - cx) * cfg.cursor_sensitivity,
+                    cy + (raw_cursor[1] - cy) * cfg.cursor_sensitivity,
+                };
+            }
 
             // Pull focus from the event stream. A change forces an
             // immediate re-derive so geometry/metadata for the new focus

@@ -14,10 +14,11 @@ jobs:
       fail-fast: false
       matrix:
         # '' = minimum_zig_version from build.zig.zon (what the package
-        # promises); latest = newest tagged release; master = nightly, as an
-        # early warning for the next release. Only master may fail.
-        zig: ['', latest, master]
-    continue-on-error: ${{ matrix.zig == 'master' }}
+        # promises); latest = newest tagged release. No nightly/master leg:
+        # Zig master removed the translateC build API this project and its
+        # toml dependency are built on, so it cannot pass until the project
+        # is ported to a newer Zig than the 0.17 it promises.
+        zig: ['', latest]
     container:
       image: archlinux:latest
     steps:

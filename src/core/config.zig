@@ -97,6 +97,12 @@ pub const Config = struct {
     /// reconnect, a lost context, the output coming back). 0 disables.
     fade_in: f32,
     cursor_smoothing: f32,
+    /// `[cursor] sensitivity` — scales the pointer's offset from the screen
+    /// centre before it reaches effects and iMouse. 1 = untouched.
+    cursor_sensitivity: f32,
+    /// `[cursor] ignore_in_window` — hold the last position from outside the
+    /// focused window while the pointer is inside it.
+    cursor_ignore_in_window: bool,
     geometry_smoothing: f32,
     /// `[transition] workspace_slide` — axis override, default auto.
     workspace_slide: WorkspaceSlideOverride,
@@ -208,6 +214,8 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8, source_path: []cons
         .transition_duration = transition_params.getFloat("duration", 0.3),
         .fade_in = @max(0.0, transition_params.getFloat("fade_in", 1.0)),
         .cursor_smoothing = cursor_params.getFloat("smoothing", 0.0),
+        .cursor_sensitivity = @max(0.0, cursor_params.getFloat("sensitivity", 1.0)),
+        .cursor_ignore_in_window = cursor_params.getBool("ignore_in_window", false),
         .geometry_smoothing = geometry_params.getFloat("smoothing", 0.0),
         .workspace_slide = parseSlideOverride(transition_params.getString("workspace_slide", null)),
         .workspace_duration = transition_params.getFloat("workspace_duration", 0),
@@ -271,6 +279,8 @@ pub fn applyOutputOverride(cfg: *Config, allocator: std.mem.Allocator, output_na
         if (v == .table) {
             const cp = EffectParams{ .table = v.table.* };
             cfg.cursor_smoothing = cp.getFloat("smoothing", cfg.cursor_smoothing);
+            cfg.cursor_sensitivity = @max(0.0, cp.getFloat("sensitivity", cfg.cursor_sensitivity));
+            cfg.cursor_ignore_in_window = cp.getBool("ignore_in_window", cfg.cursor_ignore_in_window);
         }
     }
     if (t.get("geometry")) |v| {
@@ -507,6 +517,8 @@ test "parse config defaults when fields missing" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.3), cfg.transition_duration, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), cfg.fade_in, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), cfg.cursor_smoothing, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cfg.cursor_sensitivity, 0.001);
+    try std.testing.expect(!cfg.cursor_ignore_in_window);
     try std.testing.expectEqual(WorkspaceSlideOverride.auto, cfg.workspace_slide);
     try std.testing.expectEqual(@as(f32, 0), cfg.workspace_duration);
     try std.testing.expectEqual(@as(?workspace_slide.Spring, null), cfg.workspace_spring);
@@ -641,6 +653,8 @@ test "applyOutputOverride inherits unspecified fields" {
         \\effect = "particles"
         \\[cursor]
         \\smoothing = 0.5
+        \\sensitivity = 2.5
+        \\ignore_in_window = true
         \\
         \\[outputs."DP-1"]
         \\effect = "starfield"
@@ -652,6 +666,8 @@ test "applyOutputOverride inherits unspecified fields" {
     applyOutputOverride(&cfg, std.testing.allocator, "DP-1");
     try std.testing.expectEqualStrings("starfield", cfg.effect);
     try std.testing.expectEqual(@as(f32, 0.5), cfg.cursor_smoothing);
+    try std.testing.expectEqual(@as(f32, 2.5), cfg.cursor_sensitivity);
+    try std.testing.expect(cfg.cursor_ignore_in_window);
 }
 
 // ---------------------------------------------------------------------------

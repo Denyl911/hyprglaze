@@ -64,6 +64,8 @@ const Resolved = struct {
     workspace_spring: ?workspace_slide.Spring,
     window_spring: ?workspace_slide.Spring,
     cursor_smoothing: f64,
+    cursor_sensitivity: f64,
+    cursor_ignore_in_window: bool,
     geometry_smoothing: f64,
     ov: ?toml.Table = null,
 };
@@ -91,6 +93,8 @@ fn resolve(cfg: *const config_mod.Config, name: ?[]const u8) Resolved {
         .workspace_spring = cfg.workspace_spring,
         .window_spring = cfg.window_spring,
         .cursor_smoothing = cfg.cursor_smoothing,
+        .cursor_sensitivity = cfg.cursor_sensitivity,
+        .cursor_ignore_in_window = cfg.cursor_ignore_in_window,
         .geometry_smoothing = cfg.geometry_smoothing,
     };
     const ov = if (name) |n| overrideTable(cfg, n) else null;
@@ -132,6 +136,8 @@ fn resolve(cfg: *const config_mod.Config, name: ?[]const u8) Resolved {
     if (t.get("cursor")) |v| if (v == .table) {
         const cp = config_mod.EffectParams{ .table = v.table.* };
         r.cursor_smoothing = cp.getFloat("smoothing", @floatCast(r.cursor_smoothing));
+        r.cursor_sensitivity = @max(0.0, cp.getFloat("sensitivity", @floatCast(r.cursor_sensitivity)));
+        r.cursor_ignore_in_window = cp.getBool("ignore_in_window", r.cursor_ignore_in_window);
     };
     if (t.get("geometry")) |v| if (v == .table) {
         const gp = config_mod.EffectParams{ .table = v.table.* };
@@ -201,6 +207,8 @@ fn putResolved(obj: *std.json.ObjectMap, arena: std.mem.Allocator, cfg: *const c
 
     var cu: std.json.ObjectMap = .empty;
     try cu.put(arena, "smoothing", .{ .float = r.cursor_smoothing });
+    try cu.put(arena, "sensitivity", .{ .float = r.cursor_sensitivity });
+    try cu.put(arena, "ignore_in_window", .{ .bool = r.cursor_ignore_in_window });
     try obj.put(arena, "cursor", .{ .object = cu });
 
     var ge: std.json.ObjectMap = .empty;

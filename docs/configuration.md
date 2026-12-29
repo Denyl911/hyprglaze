@@ -109,6 +109,8 @@ duration = 0.25
 
 [cursor]
 smoothing = 0.0       # extra lag on the cursor; 0 = none (it is sampled every frame)
+sensitivity = 1.0     # scales the pointer's reach around the screen centre; 1 = as reported
+ignore_in_window = false  # hold the last outside position while the pointer is over the focused window
 
 [geometry]
 smoothing = 0.0       # extra lag on top of the mirrored animation; 0 = none
