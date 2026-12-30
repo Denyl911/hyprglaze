@@ -366,6 +366,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // Last pointer position from outside the focused window, for
     // [cursor] ignore_in_window. Unscaled, so sensitivity applies once.
     var held_cursor: ?[2]f32 = null;
+    // Last pointer position inside this instance's monitor, for the
+    // off-monitor freeze below. Unscaled, same reason.
+    var held_on_monitor: ?[2]f32 = null;
 
     // Watcher health: reinstall when the heartbeat lapses (config reload
     // recreates the Lua state; someone may also eval it away). Attempts
@@ -540,6 +543,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 r.scale,
             );
             var raw_cursor = cached_cursor;
+
+            // Off-monitor freeze: the pointer only stirs this instance's
+            // wallpaper while it is on this instance's output. Outside it,
+            // keep feeding the last on-monitor position (the transition
+            // smoothing then eases back in when it returns).
+            const on_monitor = raw_cursor[0] >= 0 and raw_cursor[0] <= r.width and
+                raw_cursor[1] >= 0 and raw_cursor[1] <= r.height;
+            if (on_monitor) {
+                held_on_monitor = raw_cursor;
+            } else if (held_on_monitor) |h| {
+                raw_cursor = h;
+            }
 
             // [cursor] ignore_in_window: while the pointer is over the
             // focused window, keep feeding the last position from outside
