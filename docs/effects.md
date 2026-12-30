@@ -59,5 +59,17 @@ does not track mouse buttons.
 
 Channels: set `channel0`..`channel3` under `[shadertoy]` to image paths (PNG/JPG);
 they are loaded and bound to `iChannel0`..`iChannel3`, with real
-`iChannelResolution`. Set `audio = true` to feed `iChannel0` a 256x2 audio
-texture (row 0 = waveform) from PulseAudio; `music = false` disables capture.
+`iChannelResolution`. KDE header directives are honored too:
+`// @channels audio, bufferA` routes audio (and leaves buffer channels
+blank — the host is single-pass) and `// @texture0 Resources/x.png`
+loads a bundled texture, resolved against the shader's `contents/ui`.
+Config `channelN` wins over directive textures. Set `audio = true` to
+feed the routed channel (channel 0 by default) a 512x2 audio texture
+(row 0 at `y≈0.25` = FFT spectrum, row 1 at `y≈0.75` = waveform) from
+PulseAudio; `music = false` disables capture.
+
+Window tracking: `iWindowCount`, `iWindowRects[16]`,
+`iWindowRectsPrev[16]` and `iWindowVelocities[16]` (px/s) carry the
+first 16 visible windows in buffer pixels, Y up, index-aligned with the
+daemon's own `iWindows`. Velocities are smoothed; previous rects are
+last frame's.

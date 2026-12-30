@@ -57,6 +57,10 @@ pub const WindowInfo = struct {
 pub const FrameState = struct {
     dt: f32,
     time: f32,
+    /// Path of the fragment shader the renderer loaded this frame (owned
+    /// by the renderer; only valid during the call). The shadertoy
+    /// effect reads it once to parse KDE channel directives.
+    shader_path: []const u8 = "",
     cursor: [2]f32,
     focused_win: transition_mod.Rect,
     /// Address of the focused window (0 = never had one). `focused_win`

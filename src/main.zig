@@ -708,6 +708,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 if (!cached_raw_pinned) strip.applyOffset(&raw_focus_win.x, &raw_focus_win.y, slide.axis, cam);
             }
             trans.update(time_f64, raw_focus_win, raw_cursor, cached_win_address);
+            {
+                var hist_rects: [hypr.max_visible_windows]transition.Rect = undefined;
+                var hist_addrs: [hypr.max_visible_windows]u64 = undefined;
+                for (0..cached_window_count) |i| {
+                    const w = cached_windows[i];
+                    hist_rects[i] = .{ .x = w.x, .y = w.y, .w = w.w, .h = w.h };
+                    hist_addrs[i] = w.address;
+                }
+                trans.rollWindowHistory(hist_rects[0..cached_window_count], hist_addrs[0..cached_window_count], dt);
+            }
 
             // Where each window will be on screen when this frame is shown:
             // its goal plus the part of Hyprland's move animation still to
@@ -732,6 +742,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             r.fx().update(.{
                 .dt = dt,
                 .time = time,
+                .shader_path = r.shader_path,
                 .cursor = trans.current_cursor,
                 .focused_win = trans.current_win,
                 .focused_address = cached_win_address,

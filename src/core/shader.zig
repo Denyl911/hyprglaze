@@ -34,6 +34,11 @@ pub const ShaderProgram = struct {
     i_window: c.GLint,
     i_windows: [max_windows]c.GLint,
     i_window_count: c.GLint,
+    /// KDE Shadertoy host names (aliases): same rects as `i_windows`,
+    /// first 16 only, plus previous rects and velocities.
+    i_window_rects: [16]c.GLint,
+    i_window_rects_prev: [16]c.GLint,
+    i_window_velocities: [16]c.GLint,
     i_transition: c.GLint,
     i_focused_index: c.GLint,
     i_prev_index: c.GLint,
@@ -107,6 +112,33 @@ pub const ShaderProgram = struct {
                 break :blk locs;
             },
             .i_window_count = c.glGetUniformLocation(program, "iWindowCount"),
+            .i_window_rects = blk3: {
+                var locs3: [16]c.GLint = undefined;
+                var n3: [32]u8 = undefined;
+                for (0..16) |i| {
+                    const s3 = std.mem.printSentinel(&n3, "iWindowRects[{d}]", .{i}, 0) catch unreachable;
+                    locs3[i] = c.glGetUniformLocation(program, s3.ptr);
+                }
+                break :blk3 locs3;
+            },
+            .i_window_rects_prev = blk4: {
+                var locs4: [16]c.GLint = undefined;
+                var n4: [32]u8 = undefined;
+                for (0..16) |i| {
+                    const s4 = std.mem.printSentinel(&n4, "iWindowRectsPrev[{d}]", .{i}, 0) catch unreachable;
+                    locs4[i] = c.glGetUniformLocation(program, s4.ptr);
+                }
+                break :blk4 locs4;
+            },
+            .i_window_velocities = blk5: {
+                var locs5: [16]c.GLint = undefined;
+                var n5: [32]u8 = undefined;
+                for (0..16) |i| {
+                    const s5 = std.mem.printSentinel(&n5, "iWindowVelocities[{d}]", .{i}, 0) catch unreachable;
+                    locs5[i] = c.glGetUniformLocation(program, s5.ptr);
+                }
+                break :blk5 locs5;
+            },
             .i_transition = c.glGetUniformLocation(program, "iTransition"),
             .i_focused_index = c.glGetUniformLocation(program, "iFocusedIndex"),
             .i_prev_index = c.glGetUniformLocation(program, "iPrevIndex"),
@@ -167,6 +199,9 @@ pub const ShaderProgram = struct {
         transition: f32 = 1.0,
         windows: [max_windows]WindowRect = undefined,
         window_count: u8 = 0,
+        /// Index-aligned previous rects/velocities for the KDE names.
+        windows_prev: [max_windows][4]f32 = @splat(.{ 0, 0, 0, 0 }),
+        windows_vel: [max_windows][2]f32 = @splat(.{ 0, 0 }),
         focused_index: i32 = -1,
         prev_index: i32 = -1,
         /// Launch fade, 0..1. Below 1 the frame is blended over `fade_bg`
@@ -207,6 +242,14 @@ pub const ShaderProgram = struct {
         for (0..u.window_count) |i| {
             if (self.i_windows[i] >= 0) {
                 c.glUniform4f(self.i_windows[i], u.windows[i].x, u.windows[i].y, u.windows[i].w, u.windows[i].h);
+            }
+            if (i < 16) {
+                if (self.i_window_rects[i] >= 0)
+                    c.glUniform4f(self.i_window_rects[i], u.windows[i].x, u.windows[i].y, u.windows[i].w, u.windows[i].h);
+                if (self.i_window_rects_prev[i] >= 0)
+                    c.glUniform4f(self.i_window_rects_prev[i], u.windows_prev[i][0], u.windows_prev[i][1], u.windows_prev[i][2], u.windows_prev[i][3]);
+                if (self.i_window_velocities[i] >= 0)
+                    c.glUniform2f(self.i_window_velocities[i], u.windows_vel[i][0], u.windows_vel[i][1]);
             }
         }
         if (self.i_window_count >= 0)

@@ -1,4 +1,5 @@
 const std = @import("std");
+const hypr = @import("hypr.zig");
 
 pub const Rect = struct {
     x: f32 = 0,
@@ -38,6 +39,13 @@ pub const TransitionState = struct {
     transition_duration: f64 = 0.3,
     transition_progress: f32 = 1.0, // 0 = just changed, 1 = settled
 
+    // Per-visible-window history for the Shadertoy host's KDE uniforms:
+    // previous frame's rect and smoothed velocity (px/s, Y up), keyed by
+    // window address so a window keeps its slot while it moves.
+    prev_rects: [hypr.max_visible_windows]Rect = @splat(.{}),
+    prev_addrs: [hypr.max_visible_windows]u64 = @splat(0),
+    velocities: [hypr.max_visible_windows][2]f32 = @splat(.{ 0, 0 }),
+
     // Smoothing factors (0 = instant, 1 = frozen)
     cursor_smoothing: f32 = 0.0,
     geometry_smoothing: f32 = 0.0,
@@ -47,6 +55,66 @@ pub const TransitionState = struct {
 
     pub fn init() TransitionState {
         return .{};
+    }
+
+    /// Roll the per-window history one frame: current rects become prev,
+    /// velocities update as smoothed Δrect/dt (px/s). `rects` are the
+    /// smoothed rects this frame (GL coords, Y up); `dt` seconds.
+    pub fn rollWindowHistory(self: *TransitionState, rects: []const Rect, addrs: []const u64, dt: f32) void {
+        const n = @min(rects.len, addrs.len);
+        var used: [hypr.max_visible_windows]bool = @splat(false);
+        for (0..n) |i| {
+            const addr = addrs[i];
+            if (addr == 0) continue;
+            var slot: ?usize = null;
+            for (0..hypr.max_visible_windows) |s| {
+                if (self.prev_addrs[s] == addr) {
+                    slot = s;
+                    break;
+                }
+            }
+            if (slot == null) {
+                for (0..hypr.max_visible_windows) |s| {
+                    if (!used[s] and self.prev_addrs[s] == 0) {
+                        slot = s;
+                        break;
+                    }
+                }
+            }
+            const s = slot orelse continue;
+            used[s] = true;
+            const prev = self.prev_rects[s];
+            const cur = rects[i];
+            if (dt > 0 and prev.hasArea()) {
+                const vx = (cur.x - prev.x) / dt;
+                const vy = (cur.y - prev.y) / dt;
+                const k: f32 = 0.35;
+                self.velocities[s][0] += (vx - self.velocities[s][0]) * k;
+                self.velocities[s][1] += (vy - self.velocities[s][1]) * k;
+            } else {
+                self.velocities[s] = .{ 0, 0 };
+            }
+            self.prev_rects[s] = cur;
+            self.prev_addrs[s] = addr;
+        }
+        // Windows that vanished this frame: clear their slot.
+        for (0..hypr.max_visible_windows) |s| {
+            if (!used[s]) {
+                self.prev_addrs[s] = 0;
+                self.velocities[s] = .{ 0, 0 };
+            }
+        }
+    }
+
+    /// Previous rect + velocity for the window at `index` in the current
+    /// frame's list, or zeros. Index-aligned with the caller's list.
+    pub fn prevAndVelocity(self: *const TransitionState, addr: u64) struct { prev: Rect, vel: [2]f32 } {
+        for (0..hypr.max_visible_windows) |s| {
+            if (self.prev_addrs[s] == addr and addr != 0) {
+                return .{ .prev = self.prev_rects[s], .vel = self.velocities[s] };
+            }
+        }
+        return .{ .prev = .{}, .vel = .{ 0, 0 } };
     }
 
     pub fn update(self: *TransitionState, time: f64, raw_win: Rect, raw_cursor: [2]f32, win_address: u64) void {
@@ -117,6 +185,27 @@ pub fn fadeIn(elapsed: f64, duration: f32) f32 {
     if (duration <= 0) return 1.0;
     const u: f32 = @floatCast(std.math.clamp(elapsed / @as(f64, duration), 0.0, 1.0));
     return u * u * (3.0 - 2.0 * u);
+}
+
+test "window history tracks prev rect and velocity by address" {
+    var st = TransitionState.init();
+    const a: u64 = 42;
+    const dt: f32 = 1.0 / 60.0;
+    // Frame 1: seed (no velocity yet — nothing to diff against).
+    st.rollWindowHistory(&.{.{ .x = 0, .y = 0, .w = 100, .h = 100 }}, &.{a}, dt);
+    var r = st.prevAndVelocity(a);
+    try std.testing.expectEqual(@as(f32, 0), r.vel[0]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), r.prev.x, 0.001);
+    // Frame 2: moved +10px in x at 60fps → smoothed velocity ≈ 0.35*600.
+    st.rollWindowHistory(&.{.{ .x = 10, .y = 0, .w = 100, .h = 100 }}, &.{a}, dt);
+    r = st.prevAndVelocity(a);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), r.prev.x, 0.001);
+    try std.testing.expect(r.vel[0] > 100 and r.vel[0] < 400);
+    // A different window gets its own slot; the vanished one is cleared.
+    st.rollWindowHistory(&.{.{ .x = 5, .y = 5, .w = 50, .h = 50 }}, &.{99}, dt);
+    try std.testing.expectEqual(@as(u64, 0), st.prevAndVelocity(a).vel[0] + @as(u64, 0));
+    try std.testing.expectApproxEqAbs(@as(f32, 0), st.prevAndVelocity(a).prev.w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 5), st.prevAndVelocity(99).prev.x, 0.001);
 }
 
 test "fadeIn disabled by a zero duration" {

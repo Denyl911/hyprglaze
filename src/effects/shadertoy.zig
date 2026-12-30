@@ -26,6 +26,7 @@ const shader_mod = @import("../core/shader.zig");
 const texture_mod = @import("../core/texture.zig");
 const audio_mod = @import("audio.zig");
 const spectral_mod = @import("spectral.zig");
+const core_shadertoy = @import("../core/shadertoy.zig");
 const iohelp = @import("../core/io_helper.zig");
 const effects = @import("../effects.zig");
 const Uniforms = @import("uniforms.zig").Uniforms;
@@ -63,9 +64,20 @@ pub const Context = struct {
     /// Paths configured per channel (owned). Empty means "blank".
     channel_paths: [n_channels][]const u8 = .{ "", "", "", "" },
 
+    /// Owned copy of the loaded shader's path (via FrameState), for
+    /// directive resolution. null until the first update with one.
+    shader_path: ?[]const u8 = null,
+    /// @channels/@texture routing applied (once, lazily).
+    directives_applied: bool = false,
+    /// Per-channel routing from the shader header (KDE directives).
+    channels: [n_channels]?core_shadertoy.ChannelSource = .{ null, null, null, null },
+    /// Per-output config audio on/off (from init params).
+    cfg_audio: bool = false,
+    /// Per-channel source after directives: which unit carries audio.
+    audio_channel: ?usize = null,
+
     /// Optional PulseAudio capture for an audio-reactive channel. When set,
-    /// channel 0 is fed a 256x2 texture (row 0 = waveform) instead of the
-    /// configured image.
+    /// the routed audio channel is fed a 512x2 texture instead of an image.
     audio: ?*audio_mod.AudioCapture = null,
     audio_tex: c.GLuint = 0,
 
@@ -109,7 +121,8 @@ pub const Context = struct {
                 ctx.channel_paths[i] = allocator.dupe(u8, p) catch "";
             }
         }
-        if (params.getBool("audio", false)) {
+        ctx.cfg_audio = params.getBool("audio", false);
+        if (ctx.cfg_audio) {
             ctx.audio = audio_mod.spawn(allocator, params) catch |err| blk: {
                 log.warn("shadertoy audio capture failed: {}", .{err});
                 break :blk null;
@@ -125,10 +138,49 @@ pub const Context = struct {
         // ~20 frame time constant, so iFrameRate is steady enough to drive
         // something with rather than twitching every frame.
         self.dt_ema += (self.dt - self.dt_ema) * 0.05;
+        if (state.shader_path.len > 0 and !self.directives_applied) {
+            if (self.shader_path == null) {
+                self.shader_path = self.allocator.dupe(u8, state.shader_path) catch null;
+            }
+        }
+    }
+
+    /// Parse the loaded shader's KDE header directives once: `@channels`
+    /// routing and `@textureN` paths, resolved against the shader's
+    /// `contents/ui` base when it lives under one. Config `channelN`
+    /// paths win over directive textures. Buffer channels stay blank
+    /// (single-pass host); audio routes to its declared channel when
+    /// capture is on, else the warning below fires once.
+    fn applyDirectivesOnce(self: *Context) void {
+        if (self.directives_applied) return;
+        self.directives_applied = true;
+        const path = self.shader_path orelse return;
+        const raw = iohelp.readFileAlloc(self.allocator, path, 8 << 20) catch return;
+        defer self.allocator.free(raw);
+        const dirs = core_shadertoy.parseChannelDirectives(self.allocator, raw, 'A') catch return;
+        self.channels = dirs.channels;
+        for (0..n_channels) |i| {
+            if (self.channel_paths[i].len != 0) continue; // config wins
+            const tex_path = dirs.textures[i] orelse continue;
+            const resolved = resolveDirectivePath(path, tex_path) orelse tex_path;
+            self.channel_paths[i] = self.allocator.dupe(u8, resolved) catch continue;
+        }
+        if (self.audio_channel == null) {
+            for (dirs.channels, 0..) |ch, i| {
+                if (ch) |src| if (src == .audio) {
+                    self.audio_channel = i;
+                };
+            }
+        }
+        if (self.audio_channel == null and self.cfg_audio) self.audio_channel = 0;
+        if (self.audio_channel != null and self.audio == null) {
+            log.warn("shader declares @channels audio but [shadertoy] audio=false; set audio=true to feed it", .{});
+        }
     }
 
     pub fn upload(self: *Context, prog: *const shader_mod.ShaderProgram) void {
         c.glUseProgram(prog.program);
+        self.applyDirectivesOnce();
 
         if (self.blank_tex == 0) self.blank_tex = makeBlankTexture();
 
@@ -137,7 +189,7 @@ pub const Context = struct {
         // still generating it, or a symlink is not there yet), so a
         // failure does not stick: retry every 30 frames until it appears.
         for (0..n_channels) |i| {
-            if (self.audio != null and i == 0) continue;
+            if (self.audio != null) if (self.audio_channel) |ac| if (ac == i) continue;
             if (self.channel_loaded[i]) continue;
             if (self.channel_paths[i].len == 0) {
                 self.channel_loaded[i] = true;
@@ -155,7 +207,7 @@ pub const Context = struct {
             self.channel_tex[i] = t;
         }
 
-        // Audio texture for channel 0, Shadertoy/KDE layout (512x2):
+        // Audio texture for its routed channel, Shadertoy/KDE layout (512x2):
         // row 0 (y≈0.25) is the FFT spectrum, row 1 (y≈0.75) the waveform.
         // Capture is 512 samples/channel (see spectral.zig); spectrum
         // bins run to 257, texels past that hold the edge value.
@@ -179,11 +231,11 @@ pub const Context = struct {
         var resolution: [n_channels][3]f32 = undefined;
         for (0..n_channels) |unit| {
             c.glActiveTexture(@as(c.GLenum, c.GL_TEXTURE0) + @as(c.GLuint, @intCast(unit)));
-            if (unit == 0 and self.audio != null) {
+            if (self.audio != null) if (self.audio_channel) |ac| if (ac == unit) {
                 c.glBindTexture(c.GL_TEXTURE_2D, self.audio_tex);
-                resolution[0] = .{ 512.0, 2.0, 1.0 };
+                resolution[unit] = .{ 512.0, 2.0, 1.0 };
                 continue;
-            }
+            };
             if (self.channel_tex[unit]) |tex| {
                 c.glBindTexture(c.GL_TEXTURE_2D, tex.id);
                 resolution[unit] = .{ @floatFromInt(tex.width), @floatFromInt(tex.height), 1.0 };
@@ -319,6 +371,42 @@ fn uploadAudio(r: *const Rows, half: bool) void {
         }
         c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, audio_tex_w, 2, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &px);
     }
+}
+
+/// Resolve a directive texture path against the shader file: absolute
+/// paths pass through; `Resources/…` and `Shaders/…` are relative to the
+/// KDE package's `contents/ui` (two levels above the shader's dir in
+/// `…/contents/ui/Shaders/…`); anything else joins the shader's dir.
+/// Returns null when there is no usable base (caller uses the raw path).
+fn resolveDirectivePath(shader_path: []const u8, tex_path: []const u8) ?[]const u8 {
+    if (tex_path.len == 0 or tex_path[0] == '/') return tex_path;
+    const dir_end = std.mem.lastIndexOfScalar(u8, shader_path, '/') orelse return null;
+    const dir = shader_path[0..dir_end];
+    const is_package_rel = std.mem.startsWith(u8, tex_path, "Resources/") or
+        std.mem.startsWith(u8, tex_path, "Shaders/");
+    if (is_package_rel) {
+        // `<pkg>/contents/ui/Shaders/X.frag` → base `<pkg>/contents/ui`.
+        if (std.mem.endsWith(u8, dir, "/Shaders")) {
+            const base_end = dir.len - "/Shaders".len;
+            return std.fmt.allocPrint(std.heap.page_allocator, "{s}/{s}", .{ dir[0..base_end], tex_path }) catch null;
+        }
+        if (std.mem.endsWith(u8, dir, "/ui")) return std.fmt.allocPrint(std.heap.page_allocator, "{s}/{s}", .{ dir, tex_path }) catch null;
+    }
+    return std.fmt.allocPrint(std.heap.page_allocator, "{s}/{s}", .{ dir, tex_path }) catch null;
+}
+
+test "resolveDirectivePath anchors package-relative textures at contents/ui" {
+    const a = std.testing.allocator;
+    const p = "/pkg/package/contents/ui/Shaders/Foo.frag";
+    const r1 = resolveDirectivePath(p, "Resources/Noise.png").?;
+    defer a.free(r1);
+    try std.testing.expectEqualStrings("/pkg/package/contents/ui/Resources/Noise.png", r1);
+    const r2 = resolveDirectivePath(p, "Shaders/Bar.png").?;
+    defer a.free(r2);
+    try std.testing.expectEqualStrings("/pkg/package/contents/ui/Shaders/Bar.png", r2);
+    const r3 = resolveDirectivePath("/home/u/shaders/x.frag", "noise.png").?;
+    defer a.free(r3);
+    try std.testing.expectEqualStrings("/home/u/shaders/noise.png", r3);
 }
 
 fn makeBlankTexture() c.GLuint {

@@ -325,6 +325,14 @@ pub const Renderer = struct {
             if (shader_time < 0) shader_time += 10_000.0;
         }
 
+        var prevs: [shader_mod.max_windows][4]f32 = @splat(.{ 0, 0, 0, 0 });
+        var vels: [shader_mod.max_windows][2]f32 = @splat(.{ 0, 0 });
+        for (0..scene.window_count) |i| {
+            const pv = trans.prevAndVelocity(scene.windows[i].address);
+            prevs[i] = .{ pv.prev.x, pv.prev.y, pv.prev.w, pv.prev.h };
+            vels[i] = pv.vel;
+        }
+
         self.prog.draw(.{
             .width = self.width,
             .height = self.height,
@@ -338,6 +346,8 @@ pub const Renderer = struct {
             .transition = trans.transition_progress,
             .windows = scene.windows.*,
             .window_count = scene.window_count,
+            .windows_prev = prevs,
+            .windows_vel = vels,
             .focused_index = focused_index,
             .prev_index = prev_index,
             .fade = fade,

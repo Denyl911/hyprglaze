@@ -77,6 +77,14 @@ const header_rest =
     \\uniform sampler2D iChannel2;
     \\uniform sampler2D iChannel3;
     \\
+    \\// Window tracking (KDE host names; first 16 visible windows, px/s
+    \\// for velocities, Y up like iMouse). Always declared so shaders can
+    \\// sample them freely; unused ones cost nothing.
+    \\uniform int iWindowCount;
+    \\uniform vec4 iWindowRects[16];
+    \\uniform vec4 iWindowRectsPrev[16];
+    \\uniform vec2 iWindowVelocities[16];
+    \\
     \\out vec4 fragColor;
     \\
     \\// Helpers in some shaders read fragCoord without taking it as a
@@ -121,6 +129,139 @@ const footer_without_params =
     \\}
     \\
 ;
+
+/// One `iChannelN` source, as declared by a KDE directive. `buffer`
+/// names a buffer pass (its letter); the single-pass host has no buffers,
+/// so those map to blank (see `shadertoy` effect) rather than failing.
+pub const ChannelSource = union(enum) {
+    blank,
+    /// A config image path (from `@textureN` or an explicit channelN).
+    image: []const u8,
+    /// The Shadertoy audio texture.
+    audio,
+    buffer: u8,
+};
+
+/// Channel routing parsed from a shader's header comments:
+/// `// @channels audio, bufferA` and `// @texture0 Resources/x.png`.
+/// Mirrors ChannelDirective.js in kde-shader-wallpaper.
+pub const ChannelDirectives = struct {
+    /// Per iChannel0..3. null = not declared.
+    channels: [4]?ChannelSource = .{ null, null, null, null },
+    textures: [4]?[]const u8 = .{ null, null, null, null },
+    /// True when any declared channel routes to audio.
+    audio: bool = false,
+};
+
+fn tokenEqualsIgnoreCase(a: []const u8, b: []const u8) bool {
+    return a.len == b.len and std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn channelSourceFromToken(tok: []const u8, self_letter: u8) ?ChannelSource {
+    const t = std.mem.trim(u8, tok, " \t\r");
+    if (t.len == 0) return null;
+    if (tokenEqualsIgnoreCase(t, "audio") or tokenEqualsIgnoreCase(t, "fft") or tokenEqualsIgnoreCase(t, "music")) {
+        return .audio;
+    }
+    if (tokenEqualsIgnoreCase(t, "none") or tokenEqualsIgnoreCase(t, "-") or tokenEqualsIgnoreCase(t, "off")) {
+        return .blank;
+    }
+    if (tokenEqualsIgnoreCase(t, "self")) return .{ .buffer = self_letter };
+    // bufferA-D / A-D
+    const lower = blk: {
+        var buf: [8]u8 = undefined;
+        const n = @min(t.len, buf.len);
+        for (0..n) |i| buf[i] = std.ascii.toLower(t[i]);
+        break :blk buf[0..n];
+    };
+    if (lower.len == 1 and lower[0] >= 'a' and lower[0] <= 'd') return .{ .buffer = std.ascii.toUpper(lower[0]) };
+    if (lower.len == 7 and std.mem.startsWith(u8, lower, "buffer") and lower[6] >= 'a' and lower[6] <= 'd') {
+        return .{ .buffer = std.ascii.toUpper(lower[6]) };
+    }
+    // tex0-3 / texture0-3 / image0-3
+    const prefixes = [_][]const u8{ "texture", "tex", "image" };
+    for (prefixes) |p| {
+        if (lower.len == p.len + 1 and std.mem.startsWith(u8, lower, p)) {
+            const d = lower[p.len];
+            if (d >= '0' and d <= '3') return .{ .image = "" }; // slot marker, resolved by index
+        }
+    }
+    return null;
+}
+
+/// Parse `@channels` / `@textureN` from the shader header (first ~60
+/// lines, matching the KDE host). `self_letter` is the buffer letter
+/// this file is ('A' for the image pass). Paths in `@textureN` are
+/// relative to the KDE package's `contents/ui`; the caller resolves
+/// them against that base.
+pub fn parseChannelDirectives(allocator: std.mem.Allocator, raw: []const u8, self_letter: u8) !ChannelDirectives {
+    _ = allocator;
+    var out = ChannelDirectives{};
+    var line_count: usize = 0;
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        line_count += 1;
+        if (line_count > 60) break;
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (!std.mem.startsWith(u8, trimmed, "//")) continue;
+        var rest = std.mem.trimStart(u8, trimmed[2..], " \t");
+        // `@texture0 path`, `@texture0: path`, `@channel audio, ...`
+        if (!std.mem.startsWith(u8, rest, "@")) continue;
+        rest = rest[1..];
+        if (std.mem.startsWith(u8, rest, "texture") or std.mem.startsWith(u8, rest, "Texture")) {
+            var idx: usize = 0;
+            var i: usize = "texture".len;
+            while (i < rest.len and std.ascii.isDigit(rest[i])) : (i += 1) {
+                idx = idx * 10 + (rest[i] - '0');
+            }
+            if (idx < 4 and i > "texture".len) {
+                const tail = std.mem.trim(u8, rest[i..], " \t:");
+                if (tail.len > 0 and tail[0] != '*') {
+                    // Strip a trailing comment if any.
+                    const end = std.mem.indexOf(u8, tail, "//") orelse tail.len;
+                    out.textures[idx] = std.mem.trimEnd(u8, tail[0..end], " \t");
+                }
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, rest, "channels") or std.mem.startsWith(u8, rest, "Channels") or
+            std.mem.startsWith(u8, rest, "channel"))
+        {
+            var payload = rest;
+            if (std.mem.startsWith(u8, payload, "channels")) payload = payload["channels".len..] else payload = payload["channel".len..];
+            payload = std.mem.trimStart(u8, payload, " \t:");
+            // Cut a trailing comment.
+            if (std.mem.indexOf(u8, payload, "//")) |c| payload = payload[0..c];
+            var slot: usize = 0;
+            var tok_it = std.mem.tokenizeAny(u8, payload, ", \t");
+            while (tok_it.next()) |tok| {
+                if (slot >= 4) break;
+                if (channelSourceFromToken(tok, self_letter)) |src| {
+                    if (src == .audio) out.audio = true;
+                    // texN/imageN markers carry no path here; resolve later.
+                    out.channels[slot] = src;
+                }
+                slot += 1;
+            }
+        }
+    }
+    return out;
+}
+
+test "parseChannelDirectives reads audio, buffers and textures" {
+    const src =
+        \\// @channels audio, bufferA
+        \\// @texture0 Resources/Noise.png
+        \\// @texture1: Shaders/x.jpg extra
+        \\void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }
+    ;
+    const d = try parseChannelDirectives(std.testing.allocator, src, 'A');
+    try std.testing.expectEqual(ChannelSource.audio, d.channels[0].?);
+    try std.testing.expectEqual(@as(u8, 'A'), d.channels[1].?.buffer);
+    try std.testing.expect(d.audio);
+    try std.testing.expectEqualStrings("Resources/Noise.png", d.textures[0].?);
+    try std.testing.expectEqualStrings("Shaders/x.jpg extra", d.textures[1].?);
+}
 
 /// Wrap `raw` into a compilable GLES 3.0 fragment shader. The result is
 /// sentinel-terminated because that is what `ShaderProgram.init` wants.
