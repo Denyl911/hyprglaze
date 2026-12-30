@@ -66,7 +66,7 @@ pub const Context = struct {
     pub fn update(self: *Context, state: effects.FrameState) void {
         const dt = std.math.clamp(state.dt, 0.0, 0.05);
         if (self.audio) |audio| {
-            const wave = audio.getWaveform();
+            const wave = audio_mod.legacyWaveform(audio);
             var peak_new: f32 = 0;
             const a = @min(1.0, 18.0 * dt); // ~55ms shape memory
             for (0..128) |i| {

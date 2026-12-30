@@ -218,7 +218,7 @@ pub const Context = struct {
         const dt = std.math.clamp(state.dt, 0.0, 0.033);
 
         // Bass envelope — drives per-body size breathing in upload.
-        const wave = audio_mod.waveformOr0(self.audio);
+        const wave = audio_mod.legacyWaveform(self.audio);
         var energy: f32 = 0;
         for (0..25) |j| energy += @abs(wave[j]) + @abs(wave[128 + j]);
         const raw = (energy / 50.0) * 6.0;

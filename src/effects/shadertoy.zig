@@ -157,9 +157,9 @@ pub const Context = struct {
 
         // Audio texture for channel 0, Shadertoy/KDE layout (512x2):
         // row 0 (y≈0.25) is the FFT spectrum, row 1 (y≈0.75) the waveform.
-        // Our capture is 256 samples (see spectral.zig), so texels past
-        // 256 in each row hold the edge value. Uploaded half-float when
-        // the driver accepts it, RGBA8 otherwise — same values either way.
+        // Capture is 512 samples/channel (see spectral.zig); spectrum
+        // bins run to 257, texels past that hold the edge value.
+        // Uploaded half-float when the driver accepts it, RGBA8 otherwise.
         if (self.audio) |cap| {
             if (self.audio_tex == 0) {
                 c.glGenTextures(1, &self.audio_tex);
@@ -278,7 +278,7 @@ fn specAt(r: *const Rows, x: usize) f32 {
 }
 
 fn waveAt(r: *const Rows, x: usize) f32 {
-    return r.wave[@min(x, 255)];
+    return r.wave[@min(x, audio_mod.samples_per_channel - 1)];
 }
 
 fn uploadAudio(r: *const Rows, half: bool) void {

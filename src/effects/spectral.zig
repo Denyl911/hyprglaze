@@ -1,17 +1,18 @@
 //! Shared spectral front-end for audio-reactive effects.
 //!
-//! AudioCapture ships TIME-DOMAIN samples (128/channel, box-averaged from
-//! a 1/60s window — effective rate ~7.7kHz, Nyquist ~3.8kHz). The older
-//! 6-band split (bands.zig, still used by voltaic) slices that window by TIME, so its
-//! "bands" are correlated loudness envelopes, not frequencies. This module
-//! does the real thing: Hann window + 128-point FFT + log-spaced bands
-//! with per-band auto-gain. Grown in whorl, extracted for reuse.
+//! AudioCapture ships TIME-DOMAIN samples (512/channel, box-averaged from
+//! a 1/60s window; legacy effects read a 2×128 view via
+//! `audio.legacyWaveform`). The older 6-band split (bands.zig) slices that
+//! window by TIME, so its "bands" are correlated loudness envelopes, not
+//! frequencies. This module does the real thing: Hann window + 512-point
+//! FFT + log-spaced bands with per-band auto-gain. Grown in whorl,
+//! extracted for reuse.
 
 const std = @import("std");
 const audio_mod = @import("audio.zig");
 const config_mod = @import("../core/config.zig");
 
-pub const fft_n = 128;
+pub const fft_n = 512;
 pub const n_bins = fft_n / 2 + 1;
 
 pub const hann: [fft_n]f32 = blk: {
@@ -27,7 +28,7 @@ pub const hann: [fft_n]f32 = blk: {
 /// Log-spaced band edges in FFT bins (~60Hz each): sub, bass, low-mid,
 /// mid, high-mid, treble. The capture's box-averaging shaves real treble;
 /// the per-band AGC in `Bands` compensates for the level differences.
-pub const band_edges = [7]usize{ 1, 3, 5, 9, 17, 33, 64 };
+pub const band_edges = [7]usize{ 1, 3, 6, 12, 24, 48, 128 };
 
 /// In-place radix-2 FFT.
 pub fn fftInPlace(re: *[fft_n]f32, im: *[fft_n]f32) void {
@@ -68,8 +69,8 @@ pub fn fftInPlace(re: *[fft_n]f32, im: *[fft_n]f32) void {
 }
 
 /// Mono-mix, Hann-window, FFT, magnitude spectrum — one capture frame in,
-/// 65 bin magnitudes out (bin width ~60Hz).
-pub fn magnitudes(wave: *const [256]f32) [n_bins]f32 {
+/// 257 bin magnitudes out (bin width ~86Hz).
+pub fn magnitudes(wave: *const [audio_mod.waveform_len]f32) [n_bins]f32 {
     return magnitudesImpl(wave).mags;
 }
 
@@ -77,18 +78,17 @@ pub fn magnitudes(wave: *const [256]f32) [n_bins]f32 {
 /// read (see audio.zig's `frames_per_read`, a sixtyeth of a second).
 const capture_fps: f32 = 60.0;
 
-fn magnitudesImpl(wave: *const [256]f32) struct { mags: [n_bins]f32, bin_width_hz: f32 } {
+fn magnitudesImpl(wave: *const [audio_mod.waveform_len]f32) struct { mags: [n_bins]f32, bin_width_hz: f32 } {
     var re: [fft_n]f32 = undefined;
     var im: [fft_n]f32 = @splat(0);
     for (0..fft_n) |i| re[i] = (wave[i] + wave[fft_n + i]) * 0.5 * hann[i];
     fftInPlace(&re, &im);
     var mags: [n_bins]f32 = undefined;
     for (0..n_bins) |k| mags[k] = @sqrt(re[k] * re[k] + im[k] * im[k]);
-    // The 128 samples span the capture's averaged window; against the
-    // true 44.1kHz that is ~344Hz/bin, but they are NOT raw 44.1kHz
-    // samples (see the module header), so the Shadertoy spectrum below
-    // is stretched by ~5.7x in frequency. Real fix is the capture
-    // resolution (512), not arithmetic here.
+    // The 512 samples span the capture's averaged 1/60s window (~86Hz/bin
+    // at 44.1kHz), but they are box-averaged (each output sample averages
+    // ~1.4 raw frames), so the effective rate is ~30kHz and the top of the
+    // spectrum is attenuated. Band AGC compensates per band.
     return .{ .mags = mags, .bin_width_hz = audio_mod.sample_rate_hz / @as(f32, fft_n) };
 }
 
@@ -147,9 +147,9 @@ pub const ShadertoyAudio = struct {
 
     /// One capture frame in, the two texture rows out. `dt` keeps the
     /// smoothing matched to ~60 Hz regardless of display refresh.
-    pub const Rows = struct { spec: [n_bins]f32, wave: [256]f32 };
+    pub const Rows = struct { spec: [n_bins]f32, wave: [audio_mod.samples_per_channel]f32 };
 
-    pub fn rows(self: *ShadertoyAudio, wave: *const [256]f32, dt: f32) Rows {
+    pub fn rows(self: *ShadertoyAudio, wave: *const [audio_mod.waveform_len]f32, dt: f32) Rows {
         const impl = magnitudesImpl(wave);
         // Hann coherent gain 0.5, single-sided ×2: a full-scale sine
         // reads amplitude ~1.0 with 4/n, exactly like KDE's host.
@@ -162,8 +162,8 @@ pub const ShadertoyAudio = struct {
             self.spec[k] = keep * self.spec[k] + (1.0 - keep) * target;
             spec[k] = self.spec[k];
         }
-        var wav: [256]f32 = undefined;
-        for (0..256) |i| {
+        var wav: [audio_mod.samples_per_channel]f32 = undefined;
+        for (0..audio_mod.samples_per_channel) |i| {
             const s = std.math.clamp(wave[i], -1.0, 1.0);
             wav[i] = (s + 1.0) * 0.5;
         }
@@ -190,7 +190,8 @@ pub const Onset = struct {
     /// Returns true on the frame a kick fires.
     pub fn update(self: *Onset, mags: *const [n_bins]f32, dt: f32, sub_level: f32) bool {
         var flux: f32 = 0;
-        for (1..5) |k| {
+        // Kick bins at ~86Hz/bin: 60-180Hz full weight (bins 1-2), 180-300Hz half (bin 3).
+        for (1..4) |k| {
             const d = std.math.log1p(mags[k]) - std.math.log1p(self.spec_prev[k]);
             if (d > 0) flux += d * (if (k < 3) @as(f32, 1.0) else 0.5);
         }
@@ -363,18 +364,18 @@ test "shadertoy normalization follows WebAudio byte-frequency mapping" {
 
 test "shadertoy rows: silence is flat, loud sines light their bin, overrange clamps" {
     var st = ShadertoyAudio{};
-    const silence: [256]f32 = @splat(0);
+    const silence: [audio_mod.waveform_len]f32 = @splat(0);
     const r0 = st.rows(&silence, 1.0 / 60.0);
     for (r0.spec) |v| try std.testing.expect(v < 0.02);
     for (r0.wave) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.5), v, 1e-6);
 
-    // A sine near bin 8 of the 128-point FFT (1kHz at the nominal rate)
-    // must peak in the low bins and stay finite when overdriven past ±1.
-    var wave: [256]f32 = undefined;
-    for (0..128) |i| {
-        const mono = @sin(2.0 * std.math.pi * 8.0 * @as(f32, @floatFromInt(i)) / 128.0) * 4.0;
+    // A sine near bin 32 of the 512-point FFT (~2.75kHz at the nominal
+    // rate) must peak there and stay finite when overdriven past ±1.
+    var wave: [audio_mod.waveform_len]f32 = undefined;
+    for (0..audio_mod.samples_per_channel) |i| {
+        const mono = @sin(2.0 * std.math.pi * 32.0 * @as(f32, @floatFromInt(i)) / 512.0) * 4.0;
         wave[i] = mono;
-        wave[128 + i] = mono;
+        wave[audio_mod.samples_per_channel + i] = mono;
     }
     var peak_bin: usize = 0;
     var peak_val: f32 = 0;
@@ -390,5 +391,5 @@ test "shadertoy rows: silence is flat, loud sines light their bin, overrange cla
         }
     }
     try std.testing.expect(peak_val > 0.8);
-    try std.testing.expect(peak_bin >= 5 and peak_bin <= 12);
+    try std.testing.expect(peak_bin >= 28 and peak_bin <= 36);
 }

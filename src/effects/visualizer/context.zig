@@ -20,7 +20,7 @@ pub const Context = struct {
     pub fn upload(self: *Context, prog: *const shader_mod.ShaderProgram) void {
         c.glUseProgram(prog.program);
 
-        const wave = self.audio.getWaveform();
+        const wave = audio_mod.legacyWaveform(self.audio);
 
         // Pack 4 samples per vec4
         // [0..31] = left channel (128 samples)

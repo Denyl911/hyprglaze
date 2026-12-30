@@ -706,7 +706,7 @@ pub const Context = struct {
 
         // ---- audio analysis (same band split as glitch/swarm) ----
         // Band split + beat detection (spectral flux on bass), see bands.zig.
-        const wave = audio_mod.waveformOr0(self.audio);
+        const wave = audio_mod.legacyWaveform(self.audio);
         const beat_hit = self.an.update(&wave, dt);
 
         // Slow energy envelope + asymmetric storm ramp: choruses snap the

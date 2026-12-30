@@ -6,7 +6,11 @@ const c = @import("c");
 
 const log = std.log.scoped(.audio);
 
-pub const samples_per_channel = 128;
+pub const samples_per_channel = 512;
+/// Legacy view size: effects written against the old 2×128 layout read the
+/// first half of each channel (downsampled in `legacyWaveform`).
+pub const legacy_samples_per_channel = 128;
+pub const waveform_len = samples_per_channel * 2;
 
 pub const sample_rate_hz: f32 = 44100.0;
 const sample_rate = 44100;
@@ -39,8 +43,30 @@ pub fn spawnIfMusic(allocator: std.mem.Allocator, params: config_mod.EffectParam
 
 /// This frame's waveform, or silence without capture: every effect's
 /// analysis decays to its no-music look on a zero signal.
-pub fn waveformOr0(cap: ?*AudioCapture) [256]f32 {
+pub fn waveformOr0(cap: ?*AudioCapture) [waveform_len]f32 {
     return if (cap) |a| a.getWaveform() else @splat(0);
+}
+
+/// View of the current waveform at the old 2×128 layout (first 128 samples
+/// of each channel, box-averaged in groups of 4). Effects written against
+/// it (milkdrop presets, bands, visualizer…) keep their exact behaviour;
+/// the spectral front-end and the Shadertoy host use the full resolution.
+pub fn legacyWaveform(cap: ?*AudioCapture) [256]f32 {
+    var out: [256]f32 = @splat(0);
+    const full = waveformOr0(cap);
+    const dec = samples_per_channel / legacy_samples_per_channel;
+    for (0..legacy_samples_per_channel) |i| {
+        var l: f32 = 0;
+        var r: f32 = 0;
+        for (0..dec) |j| {
+            l += full[i * dec + j];
+            r += full[samples_per_channel + i * dec + j];
+        }
+        const inv = 1.0 / @as(f32, @floatFromInt(dec));
+        out[i] = l * inv;
+        out[128 + i] = r * inv;
+    }
+    return out;
 }
 
 pub const AudioCapture = struct {
@@ -54,7 +80,7 @@ pub const AudioCapture = struct {
     // other holds. The high bit on `ready` marks unread data; the reader
     // leaves it clear so it keeps re-reading its own slot until the next
     // publish.
-    waveform: [3][256]f32 = @splat(@splat(0)),
+    waveform: [3][waveform_len]f32 = @splat(@splat(0)),
     ready: std.atomic.Value(u8) = std.atomic.Value(u8).init(1),
     write_slot: u8 = 0, // owned by the capture thread
     read_slot: u8 = 2, // owned by the render thread
@@ -101,7 +127,7 @@ pub const AudioCapture = struct {
         self.thread = null;
     }
 
-    pub fn getWaveform(self: *AudioCapture) [256]f32 {
+    pub fn getWaveform(self: *AudioCapture) [waveform_len]f32 {
         self.lockReader();
         defer self.unlock();
         // Take the ready slot only when it holds unread data; hand back the
@@ -190,7 +216,7 @@ pub const AudioCapture = struct {
                     }
                     const inv = 1.0 / @as(f32, @floatFromInt(step));
                     self.waveform[wi][i] = left * inv;
-                    self.waveform[wi][128 + i] = right * inv;
+                    self.waveform[wi][samples_per_channel + i] = right * inv;
                 }
 
                 // Publish: exchange the filled slot into ready and reclaim

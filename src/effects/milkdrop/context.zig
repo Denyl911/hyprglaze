@@ -3,6 +3,7 @@ const shader_mod = @import("../../core/shader.zig");
 const config_mod = @import("../../core/config.zig");
 const effects = @import("../../effects.zig");
 const spectral = @import("../spectral.zig");
+const audio_mod = @import("../audio.zig");
 const presets = @import("presets.zig");
 const geometry = @import("../geometry.zig");
 const Batch = geometry.Batch;
@@ -242,7 +243,7 @@ pub const Context = struct {
 
         // Real waveform when there is one, the dream wave when quiet.
         var wave: [256]f32 = @splat(0);
-        if (self.music.audio) |a| wave = a.getWaveform();
+        if (self.music.audio) |a| wave = audio_mod.legacyWaveform(a);
         var rms: f32 = 0;
         for (wave) |v| rms += v * v;
         rms = @sqrt(rms / 256.0);
@@ -259,7 +260,19 @@ pub const Context = struct {
                 wave[128 + i] = wave[128 + i] * (1 - self.idle) + r * self.idle;
             }
         }
-        const mags = spectral.magnitudes(&wave);
+        // magnitudes() wants the full-resolution capture; repeat the
+        // legacy 128-sample view ×4 (zero-order hold) so presets keep
+        // their exact input.
+        var full_wave: [audio_mod.waveform_len]f32 = undefined;
+        for (0..256) |i| {
+            const ch = i / 128;
+            const j = i % 128;
+            full_wave[ch * audio_mod.samples_per_channel + j * 4] = wave[i];
+            full_wave[ch * audio_mod.samples_per_channel + j * 4 + 1] = wave[i];
+            full_wave[ch * audio_mod.samples_per_channel + j * 4 + 2] = wave[i];
+            full_wave[ch * audio_mod.samples_per_channel + j * 4 + 3] = wave[i];
+        }
+        const mags = spectral.magnitudes(&full_wave);
 
         // Inputs every preset's equations see. Quiet, the bands breathe on
         // slow LFOs instead of sitting at zero.
