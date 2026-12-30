@@ -61,6 +61,9 @@ pub const FrameState = struct {
     /// by the renderer; only valid during the call). The shadertoy
     /// effect reads it once to parse KDE channel directives.
     shader_path: []const u8 = "",
+    /// Surface size in px (buffer pixels). Zero for callers that do not set it.
+    width: f32 = 0,
+    height: f32 = 0,
     cursor: [2]f32,
     focused_win: transition_mod.Rect,
     /// Address of the focused window (0 = never had one). `focused_win`
@@ -69,6 +72,10 @@ pub const FrameState = struct {
     /// look the address up in `windows` before trusting it.
     focused_address: u64 = 0,
     windows: []const shader_mod.ShaderProgram.WindowRect,
+    /// Index-aligned previous rects (x,y,w,h) and velocities (px/s) for
+    /// `windows`, for hosts that expose them (shadertoy KDE names).
+    windows_prev: []const [4]f32 = &.{},
+    windows_vel: []const [2]f32 = &.{},
     window_info: ?[]const WindowInfo = null,
     focused_class: [64]u8 = @splat(0),
     focused_class_len: u8 = 0,

@@ -49,16 +49,43 @@ The KDE clone is a local test corpus only. It is not committed or vendored
 - Add keyboard state (`iKeyboard`) if a cheap, compositor-safe source exists.
 - Keep the current warning when a shader samples an unbound channel.
 
-## Phase 4 — multi-pass shaders
+## Phase 4 — multi-pass shaders (done, `a62fd94`..`c26f28a` follow-ups)
 
-- Detect and run `_bufferA`–`_bufferD` passes: each buffer owns an FBO and the
-  previous frames, in dependency order, before the image pass.
-- Map Shadertoy's buffer uniforms and `iChannel` bindings between buffers.
-- Support cubemap/volume channel types where the source can provide them.
-- Handle feedback safely: one read texture, one write FBO per pass, no
-  read/write aliasing.
-- Revisit shader time: each loaded pass shares the image pass's time base, and
-  `iFrame`/`iTimeDelta` stay consistent across passes.
+Corpus facts (2026-12-29, `kde-shader-wallpaper` on branch `master`): 24
+multi-pass families — 7 at the root (`Hive_Spectrum`, `Ring_Spectrum`,
+`Ysin_Ember{,_Wave,_Mix,_Big_Beat,_Harmony_Beat}`), all `audio + bufferA`;
+17 under `WindowReactive/`, most with `bufferA/B/C` plus a `_common.frag`
+shared header. KDE's host runs buffers in fixed A→B→C→D order, substepped
+to ~240 steps/s, with a per-frame opt-out (`// @substeps 1` /
+`m_bufferPerFrame`), ping-pong FBOs at the output size, and per-pass
+`@channels` mappings (20 = audio).
+
+Shipped (v1, one step per frame — Shadertoy parity):
+
+- **Detection**: sibling files by name — `Foo_bufferA..D.frag` next to
+  `Foo.frag`, plus optional `Foo_common.frag` prepended (with `#line`
+  bracketing, source 2 for the common body) to every pass including the
+  image (`core/shadertoy.zig:findPassFiles`, `wrapWithCommon`). Missing
+  siblings mean single-pass, never an error.
+- **Pipeline**: one FBO pair (ping-pong) per buffer, half-float with the
+  RGBA8 fallback probe; both surfaces cleared on (re)allocation. Buffers
+  run A→D before the image pass — the corpus needs no topological sort.
+- **Channels per pass**: the `@channels` tokens parsed in phase 3;
+  `self`/buffer letters bind that buffer's *previous-frame* output,
+  `audio` binds the shared audio texture, `texN` the directive/config
+  image. No read/write aliasing. Without a directive, channel 0 defaults
+  to Buffer A (KDE/Shadertoy default).
+- **Uniforms**: every pass gets the full Shadertoy block (time base and
+  `iFrame` shared with the image pass), `iResolution` = the full output
+  size, plus `iWindowCount/Rects/Prev/Velocities` from the window
+  snapshot (fed index-aligned via `FrameState`).
+- **Fallback (ground rule)**: a pass that fails to wrap/compile is
+  skipped with a warning; the image pass still draws — never black.
+
+Deferred: substepping to ~240 steps/s (`iTimeDelta` splitting +
+`// @substeps 1` opt-out + `iSubstep(s)` uniforms), reduced sim size
+(KDE's `m_bufferSimSize`), cubemap/volume channels (no source in
+hyprglaze), video, `iKeyboard`.
 
 ## Phase 5 — KDE corpus and polish
 

@@ -105,6 +105,9 @@ pub fn render(
         r.fx().update(.{
             .dt = dt,
             .time = t,
+            .shader_path = shader_path,
+            .width = w,
+            .height = h,
             .cursor = trans.current_cursor,
             .focused_win = trans.current_win,
             .focused_address = trans.focused_address,

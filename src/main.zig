@@ -738,15 +738,27 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 transition.smoothAlpha(cfg.geometry_smoothing, dt),
             );
 
+            var hist_prev: [hypr.max_visible_windows][4]f32 = @splat(.{ 0, 0, 0, 0 });
+            var hist_vel: [hypr.max_visible_windows][2]f32 = @splat(.{ 0, 0 });
+            for (cached_windows[0..cached_window_count], 0..) |w, i| {
+                const pv = trans.prevAndVelocity(w.address);
+                hist_prev[i] = .{ pv.prev.x, pv.prev.y, pv.prev.w, pv.prev.h };
+                hist_vel[i] = pv.vel;
+            }
+
             // Update effect
             r.fx().update(.{
                 .dt = dt,
                 .time = time,
                 .shader_path = r.shader_path,
+                .width = r.width,
+                .height = r.height,
                 .cursor = trans.current_cursor,
                 .focused_win = trans.current_win,
                 .focused_address = cached_win_address,
                 .windows = cached_windows[0..cached_window_count],
+                .windows_prev = hist_prev[0..cached_window_count],
+                .windows_vel = hist_vel[0..cached_window_count],
                 .window_info = cached_window_info[0..cached_window_count],
                 .focused_class = cached_focused_class,
                 .focused_class_len = cached_focused_class_len,

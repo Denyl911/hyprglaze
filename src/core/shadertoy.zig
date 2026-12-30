@@ -263,9 +263,61 @@ test "parseChannelDirectives reads audio, buffers and textures" {
     try std.testing.expectEqualStrings("Shaders/x.jpg extra", d.textures[1].?);
 }
 
+/// File names of the buffer passes belonging to `image_path`
+/// (`Foo_bufferA.frag` … next to `Foo.frag`), allocated or null when the
+/// sibling does not exist. `common` is `Foo_common.frag`. Caller frees.
+pub const PassFiles = struct {
+    common: ?[]u8 = null,
+    buffers: [4]?[]u8 = .{ null, null, null, null },
+
+    pub fn deinit(self: *PassFiles, allocator: std.mem.Allocator) void {
+        if (self.common) |p| allocator.free(p);
+        for (self.buffers) |b| {
+            if (b) |p| allocator.free(p);
+        }
+        self.* = .{};
+    }
+};
+
+/// Probe for multipass siblings of `image_path` on disk. A path ending in
+/// `_bufferX.frag` itself is its own image pass (no siblings probed).
+pub fn findPassFiles(allocator: std.mem.Allocator, image_path: []const u8) !PassFiles {
+    var out = PassFiles{};
+    errdefer out.deinit(allocator);
+    if (image_path.len < 5 or !std.mem.endsWith(u8, image_path, ".frag")) return out;
+    const stem = image_path[0 .. image_path.len - 5];
+    if (std.mem.indexOf(u8, stem, "_buffer")) |bi| {
+        const rest = stem[bi + "_buffer".len ..];
+        if (rest.len == 1 and rest[0] >= 'A' and rest[0] <= 'D') return out;
+    }
+    const common_path = try std.fmt.allocPrint(allocator, "{s}_common.frag", .{stem});
+    if (iohelp.exists(common_path)) {
+        out.common = common_path;
+    } else {
+        allocator.free(common_path);
+    }
+    const letters = [_]u8{ 'A', 'B', 'C', 'D' };
+    for (letters, 0..) |letter, i| {
+        const p = try std.fmt.allocPrint(allocator, "{s}_buffer{c}.frag", .{ stem, letter });
+        if (iohelp.exists(p)) {
+            out.buffers[i] = p;
+        } else {
+            allocator.free(p);
+        }
+    }
+    return out;
+}
+
 /// Wrap `raw` into a compilable GLES 3.0 fragment shader. The result is
 /// sentinel-terminated because that is what `ShaderProgram.init` wants.
 pub fn wrap(allocator: std.mem.Allocator, raw: []const u8) ![:0]u8 {
+    return wrapWithCommon(allocator, raw, null);
+}
+
+/// `wrap` with a shared `_common.frag` body prepended (bracketed by
+/// `#line` so errors still name the pass file). The common source is raw
+/// GLSL (constants/helpers), not a `mainImage` body.
+pub fn wrapWithCommon(allocator: std.mem.Allocator, raw: []const u8, common: ?[]const u8) ![:0]u8 {
     const body = try allocator.dupe(u8, raw);
     defer allocator.free(body);
 
@@ -297,12 +349,46 @@ pub fn wrap(allocator: std.mem.Allocator, raw: []const u8) ![:0]u8 {
     // preprocessor directive preceded by tokens, which GLSL rejects with
     // "preprocessor directive cannot be preceded by another token".
     const sep: []const u8 = if (body.len > 0 and body[body.len - 1] != '\n') "\n" else "";
+    if (common) |com| {
+        const com_sep: []const u8 = if (com.len > 0 and com[com.len - 1] != '\n') "\n" else "";
+        const com_body = try allocator.dupe(u8, com);
+        defer allocator.free(com_body);
+        blankDirectives(com_body);
+        return std.fmt.allocPrintSentinel(
+            allocator,
+            "{s}{s}{s}#line 1 2\n{s}{s}#line 1 0\n{s}{s}#line 1 1\n{s}",
+            .{ version, extensions, header_rest, com_body, com_sep, body, sep, footer },
+            0,
+        );
+    }
     return std.fmt.allocPrintSentinel(
         allocator,
         "{s}{s}{s}#line 1 0\n{s}{s}#line 1 1\n{s}",
         .{ version, extensions, header_rest, body, sep, footer },
         0,
     );
+}
+
+test "wrapWithCommon puts the shared body before the pass body" {
+    const wrapped = try wrapWithCommon(
+        std.testing.allocator,
+        "void mainImage(out vec4 c, in vec2 p) { c = vec4(K); }",
+        "const float K = 0.5;\n",
+    );
+    defer std.testing.allocator.free(wrapped);
+    const k = std.mem.indexOf(u8, wrapped, "const float K");
+    const main = std.mem.indexOf(u8, wrapped, "void mainImage");
+    try std.testing.expect(k != null and main != null and k.? < main.?);
+}
+
+test "findPassFiles probes siblings by name" {
+    var pf = try findPassFiles(std.testing.allocator, "shaders/shadertoy/default.frag");
+    defer pf.deinit(std.testing.allocator);
+    try std.testing.expect(pf.common == null);
+    for (pf.buffers) |b| try std.testing.expect(b == null);
+    var self_pf = try findPassFiles(std.testing.allocator, "x/Foo_bufferA.frag");
+    defer self_pf.deinit(std.testing.allocator);
+    try std.testing.expect(self_pf.common == null);
 }
 
 test "wrap separates the footer from a body without a trailing newline" {
